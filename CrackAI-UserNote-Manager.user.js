@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.1
+// @version       1.0.2
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
 // @run-at        document-idle
 // @sandbox       DOM
 // @noframes
+// @grant         GM_info
 // @grant         GM_getValue
 // @grant         GM_setValue
 // @grant         GM_deleteValue
@@ -21,7 +22,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.1", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.2", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -920,7 +921,9 @@ function instruction(stage, cfg, extra = "") {
 // 41-api.js
 const sessionSecrets = new Map();
 function secureStorage() {
-  check(typeof GM_info !== "undefined" && GM_info.sandboxMode === "dom" && typeof GM_getValue === "function" && typeof GM_xmlhttpRequest === "function", "Tampermonkey를 최신 버전으로 업데이트하고 DOM 격리 실행을 허용하세요.", "key");
+  const mode = typeof GM_info !== "undefined" ? GM_info.sandboxMode : undefined;
+  check(["dom", "js"].includes(mode), "격리 실행을 확인할 수 없습니다 (" + (["raw", "dom", "js"].includes(mode) ? mode : "미확인") + "). Tampermonkey 설정 → 고급 → 보안 → Sandbox Mode를 All로 변경하고 새로고침하세요. API 키 보호를 위해 페이지 직접 실행은 지원하지 않습니다.", "key");
+  check([typeof GM_getValue, typeof GM_setValue, typeof GM_deleteValue, typeof GM_xmlhttpRequest].every(t => t === "function"), "Tampermonkey 권한이 누락되었습니다. 스크립트를 다시 설치하세요.", "key");
 }
 function vault(account) {
   const prefix = "unm/v1/" + account + "/";
@@ -1113,10 +1116,10 @@ function callNetwork(req, signal) {
     });
     try {
       handle = GM_xmlhttpRequest({
-        method: "POST",
+        method: req.method ?? "POST",
         url: req.url,
         headers: req.headers,
-        data: JSON.stringify(req.body),
+        ...(req.body === undefined ? {} : {data: JSON.stringify(req.body)}),
         anonymous: true,
         redirect: "error",
         timeout: 95000,
@@ -1146,6 +1149,60 @@ function callNetwork(req, signal) {
       finish(reject, new AppError("외부 요청 권한을 확인하세요.", "net"));
     }
   });
+}
+// Model discovery is read-only, does not send chat or generate tokens.
+function modelListRequest(provider, key, cursor = "") {
+  check(Object.hasOwn(PROVIDERS, provider) && nonempty(key), "API 키를 먼저 설정하세요.", "key");
+  const url = new URL({openai: "https://api.openai.com/v1/models", anthropic: "https://api.anthropic.com/v1/models", google: "https://generativelanguage.googleapis.com/v1beta/models"}[provider]);
+  const headers = {};
+  if (provider === "openai") headers.Authorization = "Bearer " + key;
+  if (provider === "anthropic") {
+    headers["x-api-key"] = key;
+    headers["anthropic-version"] = "2023-06-01";
+    headers["anthropic-dangerous-direct-browser-access"] = "true";
+    url.searchParams.set("limit", "100");
+    if (cursor) url.searchParams.set("after_id", cursor);
+  }
+  if (provider === "google") {
+    headers["x-goog-api-key"] = key;
+    url.searchParams.set("pageSize", "100");
+    if (cursor) url.searchParams.set("pageToken", cursor);
+  }
+  return {method: "GET", url: url.href, headers};
+}
+function textModelCandidate(provider, id, model) {
+  if (!validModelId(id)) return false;
+  // Metadata is incomplete for some providers. Filter obvious non-text endpoints only.
+  if (/(?:^|[-_])(?:embedding[s]?|embed|moderation|image|imagen|audio|tts|transcribe|realtime|whisper|dall-e|veo|lyria|speech|computer-use|search-preview|deep-research)(?:[-_.:]|$)/i.test(id)) return false;
+  if (provider === "google") return Array.isArray(model.supportedGenerationMethods) && model.supportedGenerationMethods.includes("generateContent");
+  if (provider === "anthropic") return /^claude-/i.test(id);
+  return /^(?:gpt-|o[0-9]|chatgpt-|ft:)/i.test(id) && !/^(?:gpt-3\.5|gpt-4-0314|gpt-4-0613)/i.test(id);
+}
+async function listModels(provider, key, {network = callNetwork, signal, guard = () => {}} = {}) {
+  let cursor = "";
+  const seen = new Set(), ids = new Set();
+  for (let page = 0; page < 30; page++) {
+    abortCheck(signal);
+    await guard();
+    const res = await network(modelListRequest(provider, key, cursor), signal);
+    abortCheck(signal);
+    if (res.status < 200 || res.status >= 300) throw statusError(res);
+    const rows = provider === "google" ? res.data?.models : res.data?.data;
+    check(Array.isArray(rows), "모델 목록 응답 형식을 확인하세요.", "format");
+    for (const m of rows) {
+      const id = provider === "google" ? (typeof m?.name === "string" ? m.name.replace(/^models\//, "") : "") : m?.id;
+      if (textModelCandidate(provider, id, m)) ids.add(id);
+    }
+    if (provider === "google") cursor = res.data.nextPageToken || "";
+    else if (provider === "anthropic" && res.data.has_more) {
+      cursor = res.data.last_id;
+      check(nonempty(cursor), "모델 목록 페이지 정보가 누락되었습니다.", "format");
+    } else cursor = "";
+    if (!cursor) return [...ids].sort((a, b) => b.localeCompare(a, "en", {numeric: true}));
+    check(typeof cursor === "string" && !seen.has(cursor), "모델 목록 페이지가 반복됩니다.", "format");
+    seen.add(cursor);
+  }
+  throw new AppError("모델 목록 조회 한도를 초과했습니다. 직접 입력할 수 있습니다.", "limit");
 }
 function statusError(res) {
   const s = res.status,
@@ -2573,9 +2630,9 @@ const SHELL_CSS = `
 *{box-sizing:border-box} [hidden]{display:none!important}
 .panel,.fab,.toast{position:fixed;z-index:2147483638}.panel{right:12px;bottom:82px;width:min(430px,calc(100vw - 24px));max-height:min(750px,calc(100dvh - 105px));display:flex;flex-direction:column;border:1px solid var(--line);border-radius:16px;background:var(--bg);box-shadow:0 10px 42px #0004;overflow:hidden;color:var(--ink)}
 header,.row,.spread{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.spread{justify-content:space-between}header{padding:12px 16px;border-bottom:1px solid var(--line);background:var(--paper)}header strong{font-size:18px}main{overflow:auto;overscroll-behavior:contain;padding:16px;min-height:0}main:focus{outline:none}
-button,select,input,textarea{font:inherit;color:var(--ink);border:1px solid var(--line);background:var(--paper);border-radius:7px;padding:6px 9px}button,select,summary,label:has(input[type=checkbox]){cursor:pointer}button:disabled{opacity:.5;cursor:default}button:hover{border-color:var(--green)}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--green);outline-offset:1px}.primary,.fab{background:var(--green);color:var(--on);font-weight:700}.fab{right:12px;bottom:70px;border-radius:24px;touch-action:none;box-shadow:0 2px 10px #0003}.panel{z-index:2147483639}
+button,select,input,textarea{font:inherit;color:var(--ink);border:1px solid var(--line);background:var(--paper);border-radius:7px;padding:6px 9px}button,select,summary,label:has(input[type=checkbox]){cursor:pointer}button:disabled{opacity:.5;cursor:default}button:hover{border-color:var(--green)}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--green);outline-offset:1px}.primary,.fab{background:var(--green);color:var(--on);font-weight:700}.fab{right:12px;bottom:124px;border-radius:24px;touch-action:none;box-shadow:0 2px 10px #0003}.panel{z-index:2147483639}
 details{margin:10px 0;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--paper)}summary{list-style:none;display:flex;align-items:center;gap:9px;background:var(--soft);padding:10px 12px;font-size:15px;font-weight:720}summary::-webkit-details-marker{display:none}summary:before{content:"▸";color:var(--green)}details[open]>summary:before{content:"▾"}details[open]>summary{border-bottom:1px solid var(--line)}.fold-body{padding:11px 12px 12px 15px}details details{border-left:3px solid var(--line)}details details summary{font-size:13px;font-weight:600}.toast{right:14px;top:16px;background:var(--ink);color:var(--bg);border-radius:8px;padding:10px;max-width:min(390px,94vw);z-index:2147483640;pointer-events:none}.toast:empty{display:none}
-label.field{display:grid;gap:4px;margin:9px 0}input:not([type=checkbox]),textarea,select{min-width:0;max-width:100%}textarea{width:100%;min-height:75px;resize:vertical;white-space:pre-wrap}p{margin:5px 0 9px}.muted,small{color:var(--muted)}.card{padding:9px 0;border-bottom:1px solid var(--line)}pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;max-height:230px;overflow:auto}.count{font-variant-numeric:tabular-nums}.warn{color:#a34427}h3{font-size:15px;margin:14px 0 5px}button,input{min-height:32px}input[type=checkbox]{min-height:0;accent-color:var(--green)}@media(max-width:480px){.panel{right:6px;bottom:8px;width:calc(100vw - 12px);max-height:calc(100dvh - 18px)}main{padding:12px}button,select,summary{min-height:38px}}`;
+label.field{display:grid;gap:4px;margin:9px 0}input:not([type=checkbox]),textarea,select{min-width:0;max-width:100%}textarea{width:100%;min-height:75px;resize:vertical;white-space:pre-wrap}p{margin:5px 0 9px}.muted,small{color:var(--muted)}.card{padding:9px 0;border-bottom:1px solid var(--line)}pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;max-height:230px;overflow:auto}.help{display:block;margin:8px 0 4px;font-size:12px;overflow-wrap:anywhere}.model-picker{flex-wrap:nowrap;margin:4px 0}.model-picker select{flex:1;min-width:0}.model-picker button{flex:none}.field-label{margin-top:9px}.count{font-variant-numeric:tabular-nums}.warn{color:#a34427}h3{font-size:15px;margin:14px 0 5px}button,input{min-height:32px}input[type=checkbox]{min-height:0;accent-color:var(--green)}@media(max-width:480px){.panel{right:6px;bottom:8px;width:calc(100vw - 12px);max-height:calc(100dvh - 18px)}main{padding:12px}button,select,summary{min-height:38px}}`;
 
 
 // 81-key-field.js
@@ -2763,8 +2820,12 @@ function row(...children) {
   n.append(...children);
   return n;
 }
-function sub(parent, label, open = false) {
+function sub(parent, label, open = false, key = label) {
   const f = fold(label, open);
+  const prefix = parent.closest("details")?.dataset.foldKey ?? "";
+  const base = prefix + "/" + encodeURIComponent(key);
+  const same = [...parent.children].filter(n => n.dataset.foldKey === base || n.dataset.foldKey?.startsWith(base + "#")).length;
+  f.box.dataset.foldKey = base + (same ? "#" + same : "");
   parent.append(f.box);
   return f.body;
 }
@@ -2787,8 +2848,12 @@ class ManagerUI {
     this.serial = 0;
     this.navigation = 0;
     this.forms = {};
+    this.views = new Map();
+    this.previous = [];
+    this.renderedMode = null;
+    this.dirtyCheck = null;
     this.ctx = engine.ctx;
-    this.settingsButton = this.act("설정", () => this.go(this.mode === "main" ? "settings" : "main"));
+    this.settingsButton = this.act("설정", () => this.mode === "main" ? this.go("settings") : this.back());
     ui.actions.prepend(this.settingsButton);
     ui.fab.addEventListener("click", () => this.handle(async () => {
       const r = await this.db.get("rooms", this.ctx.id);
@@ -2797,8 +2862,14 @@ class ManagerUI {
       }));
     }));
     ui.close.addEventListener("click", () => {
+      this.captureView();
+      this.navigation++;
       this.mode = "main";
       this.forms = {};
+      this.previous = [];
+      this.dirtyCheck = null;
+      this.renderedMode = null;
+      this.stamp = "";
       ui.content.replaceChildren();
     });
   }
@@ -2844,12 +2915,25 @@ class ManagerUI {
     }, cls);
     return b;
   }
-  go(mode, data = {}) {
+  captureView() {
+    if (!this.renderedMode) return;
+    const destination = this.ui.content;
+    this.views.set(this.renderedMode, {top: destination.scrollTop, folds: new Map([...destination.querySelectorAll("details[data-fold-key]")].map(n => [n.dataset.foldKey, n.open]))});
+  }
+  go(mode, data = {}, returning = false) {
+    this.captureView();
+    if (!returning && mode !== this.mode) this.previous.push({mode: this.mode, data: this.forms});
+    if (mode === "main") this.previous = [];
     this.navigation++;
     this.mode = mode;
     this.forms = data;
-    this.ui.content.scrollTop = 0;
+    this.dirtyCheck = null;
     return this.reload(true);
+  }
+  back(saved = false) {
+    if (!saved && this.dirtyCheck?.() && !confirm("저장하지 않은 변경사항을 취소할까요?")) return;
+    const prev = this.previous.pop() ?? {mode: "main", data: {}};
+    return this.go(prev.mode, prev.data, true);
   }
   async reload(force = false) {
     if (!this.live()) return;
@@ -2871,8 +2955,8 @@ class ManagerUI {
     this.cfg = cfg;
     const destination = this.ui.content,
       c = el("div");
-    const opened = new Set([...destination.querySelectorAll("details[open]>summary")].map(n => n.textContent));
-    const top = destination.scrollTop;
+    this.captureView();
+    const mode = this.mode;
     this.ui.heading.textContent = {
       main: "유저노트",
       settings: "설정",
@@ -2890,10 +2974,13 @@ class ManagerUI {
     if (this.mode === "history") this.history(c, r, cfg);
     if (this.mode === "settings") await settingsPanel(this, c, r, cfg);
     if (this.mode === "preset") presetForm(this, c, cfg);
-    if (seq === this.serial && this.live()) {
-      for (const n of c.querySelectorAll("details>summary")) if (opened.has(n.textContent)) n.parentElement.open = true;
+    if (seq === this.serial && nav === this.navigation && this.live()) {
+      this.captureView();
+      const saved = this.views.get(mode);
+      for (const n of c.querySelectorAll("details[data-fold-key]")) if (saved?.folds.has(n.dataset.foldKey)) n.open = saved.folds.get(n.dataset.foldKey);
       destination.replaceChildren(c);
-      destination.scrollTop = top;
+      this.renderedMode = mode;
+      destination.scrollTop = saved?.top ?? 0;
       this.stamp = stamp;
     }
   }
@@ -2969,10 +3056,10 @@ class ManagerUI {
       x.hold = "";
     })));
     c.append(buttons);
-    const pf = sub(c, "프리셋 선택 · " + r.selected.length);
+    const pf = sub(c, "프리셋 선택 · " + r.selected.length, false, "preset-choices");
     this.presetChoices(pf, r, cfg);
     const memories = memoryView(r),
-      mem = sub(c, "누적 기억 · " + memories.length + (r.conflicts.length ? " / 충돌 " + r.conflicts.length : ""));
+      mem = sub(c, "누적 기억 · " + memories.length + (r.conflicts.length ? " / 충돌 " + r.conflicts.length : ""), false, "memories");
     const last = r.notes[0],
       omitted = new Set(last?.excluded ?? []);
     for (const m of memories) {
@@ -2985,7 +3072,7 @@ class ManagerUI {
     if (!memories.length) mem.append(el("p", "확정된 채팅을 요약하거나 기억을 직접 추가하세요.", "muted"));
     mem.append(this.act("기억 추가", () => this.go("mem")));
     for (const conflict of r.conflicts) {
-      const f = sub(mem, "근거 충돌 · " + conflict.kind);
+      const f = sub(mem, "근거 충돌 · " + conflict.kind, false, "conflict-" + conflict.id);
       f.append(el("p", conflict.text), el("p", "근거가 바뀌어 출력에서 보류했습니다.", "muted"), this.act("정정하기", () => this.go("mem", {
         conflict: conflict.id
       })), this.act("보류 항목 삭제", () => {
@@ -2995,7 +3082,7 @@ class ManagerUI {
       }));
     }
     if (r.segments.length) {
-      const s = sub(mem, "구간별 요약 · " + r.segments.length);
+      const s = sub(mem, "구간별 요약 · " + r.segments.length, false, "segments");
       const at = new Map(r.refs.map(x => [x.key, x.ordinal]));
       for (const g of [...r.segments].sort((a, b) => at.get(b.refs[0].key) - at.get(a.refs[0].key))) {
         sub(s, at.get(g.refs[0].key) + "–" + at.get(g.refs.at(-1).key) + "턴").append(el("p", g.summary));
@@ -3022,7 +3109,7 @@ class ManagerUI {
       }))));
     } else c.append(el("p", last ? "프리셋이나 기억이 바뀌었습니다. 새로 생성해 주세요." : "생성한 유저노트가 여기에 표시됩니다.", "muted"));
     if (last?.excluded.length) {
-      const f = sub(c, "기억 " + last.excluded.length + "개 제외됨");
+      const f = sub(c, "기억 " + last.excluded.length + "개 제외됨", false, "excluded");
       for (const m of memories.filter(v => omitted.has("m:" + v.id))) {
         f.append(el("p", m.text), this.act("복원 · 다음 출력에 포함", () => this.change(x => changeMemory(x, m.id, {
           restored: true,
@@ -3235,6 +3322,9 @@ function presetForm(ui, c, cfg) {
     cat = input(initial?.category ?? "사용자"),
     text = area(initial?.text ?? ""),
     locked = input(initial?.locked ?? false, "checkbox");
+  const fields = () => JSON.stringify([title.value, desc.value, cat.value, text.value, locked.checked]);
+  const original = fields();
+  ui.dirtyCheck = () => fields() !== original;
   c.append(field("제목", title), field("설명", desc), field("카테고리", cat), field("실제 삽입 문구", text), checkLabel("압축 금지 · 원문 그대로 삽입", locked), ui.act("프리셋 저장", async () => {
     check(nonempty(title.value) && nonempty(text.value), "제목과 삽입 문구를 입력하세요.");
     const p = {
@@ -3252,8 +3342,8 @@ function presetForm(ui, c, cfg) {
         x.presets[i] = p;
       } else x.presets.push(p);
     });
-    await ui.go("settings");
-  }, "primary"));
+    await ui.back(true);
+  }, "primary"), button("취소", () => ui.back()));
 }
 async function removePreset(ui, id) {
   await ui.db.tx(["rooms", "settings"], "readwrite", async s => {
@@ -3273,21 +3363,75 @@ async function removePreset(ui, id) {
     }
   });
 }
-function modelFields(parent, model) {
+function modelFields(ui, parent, model, auto = false) {
   const p = selectBox(Object.entries(PROVIDERS), model.provider),
-    m = input(model.id),
-    eff = selectBox(["", "none", "minimal", "low", "medium", "high", "xhigh", "max"].map(x => [x, x || "모델 기본값"]), model.effort);
-  p.onchange = () => {
-    m.value = MODELS[p.value];
-    eff.value = "";
+    m = selectBox([], ""), custom = input(model.id),
+    eff = selectBox(["", "none", "minimal", "low", "medium", "high", "xhigh", "max"].map(x => [x, x || "모델 기본값"]), model.effort),
+    help = el("p", "API 키 등록 후 모델 목록을 불러올 수 있습니다.", "muted help");
+  m.setAttribute("aria-label", "모델 ID");
+  custom.setAttribute("aria-label", "모델 ID 직접 입력");
+  const CUSTOM = "__custom__";
+  let selected = model.id, manual = false, generation = 0, loading = false, loaded = false;
+  function fill(ids, keep = selected) {
+    const all = [...new Set([...(keep ? [keep] : []), ...ids])];
+    m.replaceChildren(...all.map(id => {const o = el("option", id); o.value = id; return o;}));
+    const o = el("option", "직접 입력…"); o.value = CUSTOM; m.append(o);
+    m.value = manual ? CUSTOM : keep;
+    custom.hidden = !manual;
+  }
+  fill([]);
+  const refresh = button("목록 조회", () => load(true));
+  const controls = row(m, refresh);
+  controls.classList.add("model-picker");
+  async function load(force = false) {
+    if (loading && !force || loaded && !force) return;
+    const provider = p.value, nav = ui.navigation, gen = ++generation;
+    loading = true; refresh.disabled = true; refresh.textContent = "조회 중…";
+    try {
+      ui.engine.guard();
+      const key = vault(ui.ctx.account).get(provider);
+      check(nonempty(key), PROVIDERS[provider] + " API 키를 먼저 등록하세요.", "key");
+      const fingerprint = await digest([provider, key]);
+      ui.modelLists ??= new Map();
+      const cached = ui.modelLists.get(provider);
+      const ids = !force && cached?.fingerprint === fingerprint ? cached.ids : await listModels(provider, key, {guard: () => ui.engine.guard()});
+      if (!ui.live() || nav !== ui.navigation || gen !== generation || p.value !== provider || !m.isConnected) return;
+      // Discard responses if the key changed while the request was running.
+      if (vault(ui.ctx.account).get(provider) !== key) {help.textContent = "API 키가 변경되었습니다. 다시 조회하세요."; return;}
+      ui.modelLists.set(provider, {fingerprint, ids});
+      loaded = true;
+      fill(ids, selected);
+      help.textContent = ids.length ? "조회 " + ids.length + "개 · 실제 사용 가능 여부는 연결 테스트로 확인하세요." : "텍스트 모델을 찾지 못했습니다. 직접 입력할 수 있습니다.";
+    } catch (e) {
+      if (gen === generation && nav === ui.navigation && m.isConnected) help.textContent = displayError(e) + " 직접 입력하거나 다시 조회하세요.";
+    } finally {
+      if (gen === generation) {loading = false; refresh.disabled = false; refresh.textContent = "목록 조회";}
+    }
+  }
+  m.addEventListener("focus", () => load());
+  m.onchange = () => {
+    manual = m.value === CUSTOM;
+    if (!manual) {selected = m.value; custom.value = selected;}
+    custom.hidden = !manual;
+    if (manual) custom.focus();
   };
-  parent.append(field("제공자", p), field("모델 ID", m), field("추론 강도", eff));
-  return () => {
-    const value = {
-      provider: p.value,
-      id: m.value.trim(),
-      effort: eff.value
+  p.onchange = () => {
+    generation++; loading = false; loaded = false; manual = false;
+    selected = MODELS[p.value]; custom.value = selected; eff.value = "";
+    fill([]); load();
+  };
+  parent.append(field("제공자", p), el("div", "모델 ID", "field-label"), controls, custom, help, field("추론 강도", eff));
+  if (auto) {
+    // Settings rendering is asynchronous; wait for the picker to be mounted.
+    const attempt = n => {
+      if (!ui.live() || ui.mode !== "settings") return;
+      if (m.isConnected) {if (vault(ui.ctx.account).get(p.value)) load();}
+      else if (n < 20) setTimeout(() => attempt(n + 1), 50);
     };
+    setTimeout(() => attempt(0), 0);
+  }
+  return () => {
+    const value = {provider: p.value, id: (manual ? custom.value : m.value).trim(), effort: eff.value};
     check(validModelId(value.id), "모델 ID를 입력하세요.");
     return value;
   };
@@ -3299,14 +3443,14 @@ function keySettings(ui, parent) {
   parent.append(field("키 보관 방식", mode), el("small", "영구 키는 Tampermonkey 전용 저장소에 보관합니다. 별도의 암호화 금고는 제공하지 않습니다."));
   for (const [p, label] of Object.entries(PROVIDERS)) {
     const registered = !!keys.get(p),
-      f = sub(parent, label + (registered ? " · 등록됨" : " · 미등록"), !registered && p === ui.cfg.model.provider);
+      f = sub(parent, label + (registered ? " · 등록됨" : " · 미등록"), !registered && p === ui.cfg.model.provider, "key-" + p);
     protectedKeyField(ui, f, p, keys);
   }
 }
 function modelSettings(ui, c, cfg) {
   const main = sub(c, "API 키와 기본 모델", true);
   keySettings(ui, main);
-  const read = modelFields(main, cfg.model);
+  const read = modelFields(ui, main, cfg.model, true);
   main.append(row(ui.act("모델 저장", () => ui.config(d => {
     d.model = read();
   })), ui.act("연결 테스트", async () => {
@@ -3330,10 +3474,10 @@ function modelSettings(ui, c, cfg) {
   main.append(el("small", "연결 테스트는 짧은 유료 요청 1회이며 재시도가 설정된 경우 추가될 수 있습니다."));
   const adv = sub(c, "작업별 모델과 프리셋");
   for (const [stage, label] of Object.entries(STAGES)) {
-    const f = sub(adv, label + " · " + (cfg.overrides[stage]?.id ?? "기본 모델 상속")),
+    const f = sub(adv, label + " · " + (cfg.overrides[stage]?.id ?? "기본 모델 상속"), false, "override-" + stage),
       on = input(!!cfg.overrides[stage], "checkbox"),
       fields = el("div");
-    const readOverride = modelFields(fields, cfg.overrides[stage] ?? cfg.model);
+    const readOverride = modelFields(ui, fields, cfg.overrides[stage] ?? cfg.model);
     fields.hidden = !on.checked;
     on.onchange = () => {
       fields.hidden = !on.checked;
@@ -3395,7 +3539,7 @@ function presetSettings(ui, c, cfg) {
   const f = sub(c, "프리셋과 세트 관리");
   f.append(ui.act("사용자 프리셋 추가", () => ui.go("preset")));
   for (const p of allPresets(cfg)) {
-    const b = sub(f, p.title + (p.id.startsWith("base-") ? " · 기본 예시" : ""));
+    const b = sub(f, p.title + (p.id.startsWith("base-") ? " · 기본 예시" : ""), false, "preset-" + p.id);
     b.append(el("small", p.category + (p.locked ? " · 원문 보호" : "")), el("p", p.description), el("pre", p.text), ui.act("복제 후 편집", () => ui.go("preset", {
       id: p.id,
       duplicate: true
@@ -3558,12 +3702,12 @@ async function settingsPanel(ui, c, r, cfg) {
   const interval = input(cfg.interval, "number");
   interval.min = "1";
   const precise = input(cfg.precise, "checkbox");
-  behavior.append(field("자동 요약 주기 (턴)", interval), checkLabel("최종 생성 시 AI 정밀 의미 검증", precise), ui.act("적용", () => ui.config(d => {
+  behavior.append(field("자동 요약 주기 (턴)", interval), row(checkLabel("최종 생성 시 AI 정밀 의미 검증", precise), ui.act("적용", () => ui.config(d => {
     const v = Number(interval.value);
     check(uint(v) && v > 0, "1 이상의 정수를 입력하세요.");
     d.interval = v;
     d.precise = precise.checked;
-  })), el("small", "의미 검증에는 별도 API 호출이 사용됩니다. AI 검증에도 누락이 있을 수 있습니다."));
+  }))), el("p", "의미 검증에는 별도 API 호출이 사용됩니다. AI 검증에도 누락이 있을 수 있습니다.", "muted help"));
   presetSettings(ui, c, cfg);
   promptSettings(ui, c, cfg);
   await costSettings(ui, c, r, cfg);
@@ -3594,20 +3738,27 @@ function dragButton(ui) {
   let pos = GM_getValue(storage, null),
     pointer = null,
     moved = false;
-  function place() {
-    if (!pos) return;
-    const x = Math.round(Math.max(0, innerWidth - ui.fab.offsetWidth - 4) * pos.x),
-      y = Math.round(Math.max(0, innerHeight - ui.fab.offsetHeight - 4) * pos.y);
-    Object.assign(ui.fab.style, {
-      left: x + "px",
-      top: y + "px",
-      right: "auto",
-      bottom: "auto"
-    });
+  function place(avoid = true) {
+    const w = ui.fab.offsetWidth, h = ui.fab.offsetHeight;
+    const maxX = Math.max(0, innerWidth - w - 4), maxY = Math.max(0, innerHeight - h - 4);
+    let x = pos ? Math.round(maxX * pos.x) : Math.max(0, innerWidth - w - 12),
+      y = pos ? Math.round(maxY * pos.y) : Math.max(0, innerHeight - h - 124);
+    const gap = 8, clamp = (v, max) => Math.max(0, Math.min(max, v));
+    const lore = avoid ? [...document.querySelectorAll("#lore-inj-entry-button, [data-lore-inj-entry='true'], .lore-inj-entry-button")].map(n => n.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth) : [];
+    const clear = (a, b) => lore.every(r => a + w + gap <= r.left || a >= r.right + gap || b + h + gap <= r.top || b >= r.bottom + gap);
+    if (!clear(x, y)) {
+      const xs = [x, 0, maxX], ys = [y, 0, maxY];
+      for (const r of lore) {xs.push(clamp(r.left - w - gap, maxX), clamp(r.right + gap, maxX)); ys.push(clamp(r.top - h - gap, maxY), clamp(r.bottom + gap, maxY));}
+      const options = xs.flatMap(a => ys.map(b => [a, b])).filter(([a,b]) => clear(a,b)).sort((a,b) => Math.hypot(a[0]-x,a[1]-y)-Math.hypot(b[0]-x,b[1]-y));
+      if (options.length) [x,y] = options[0];
+    }
+    const left = x + "px", top = y + "px";
+    if (ui.fab.style.left !== left || ui.fab.style.top !== top) Object.assign(ui.fab.style, {left, top, right: "auto", bottom: "auto"});
   }
   place();
-  const resize = () => place();
+  const resize = () => { if (!pointer) place(); };
   window.addEventListener("resize", resize);
+  const collisionTimer = setInterval(resize, 500);
   ui.fab.addEventListener("pointerdown", e => {
     const rect = ui.fab.getBoundingClientRect();
     pointer = {
@@ -3633,11 +3784,12 @@ function dragButton(ui) {
       x: clamp((e.clientX - pointer.dx) / Math.max(1, innerWidth - ui.fab.offsetWidth - 4)),
       y: clamp((e.clientY - pointer.dy) / Math.max(1, innerHeight - ui.fab.offsetHeight - 4))
     };
-    place();
+    place(false);
   });
   const end = () => {
     if (pointer && moved) GM_setValue(storage, pos);
     pointer = null;
+    place();
   };
   ui.fab.addEventListener("pointerup", end);
   ui.fab.addEventListener("pointercancel", end);
@@ -3648,7 +3800,7 @@ function dragButton(ui) {
       moved = false;
     }
   }, true);
-  return () => window.removeEventListener("resize", resize);
+  return () => {clearInterval(collisionTimer); window.removeEventListener("resize", resize);};
 }
 async function startManager() {
   if (window.top !== window || location.hostname !== "crack.wrtn.ai" || document.getElementById("crackai-usernote-manager-panel")) return;
