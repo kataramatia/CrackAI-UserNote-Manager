@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.2
+// @version       1.0.3
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -22,7 +22,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.2", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.3", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -200,10 +200,14 @@ function rawMessage(m, room, owners) {
     check(m[k] == null || Array.isArray(m[k]) && !m[k].length, "응답 후보 목록 형식이 변경되었습니다.", "schema");
   }
   const status = String(m.status ?? "").toLowerCase();
-  const finished = ["", "done", "success", "completed", "complete", "finished", "normal", "sent", "created", "chat_complete", "active"];
+  const finished = ["", "end", "done", "success", "completed", "complete", "finished", "normal", "sent", "created", "chat_complete", "active"];
   const generating = ["streaming", "pending", "generating", "in_progress", "processing", "loading", "writing"];
   const discarded = ["deleted", "failed", "error", "cancelled", "canceled", "discarded", "inactive"];
-  check([...finished, ...generating, ...discarded].includes(status), "지원하지 않는 크랙 응답 상태입니다. 수집을 보류했습니다.", "schema");
+  if (![...finished, ...generating, ...discarded].includes(status)) {
+    // Report only short enum-shaped status values, never arbitrary response text or IDs.
+    const safeStatus = typeof m.status === "string" && /^[a-z][a-z0-9_-]{0,23}$/i.test(m.status) && !/^(?:sk-|bearer|AIza|eyJ)/i.test(m.status) ? m.status : "표시 생략(비표준 형식)";
+    throw new AppError(`지원하지 않는 크랙 응답 상태입니다. 수집을 보류했습니다. (status: ${safeStatus}, role: ${m.role})`, "schema");
+  }
   const links = [];
   if (Array.isArray(m.situationImages)) for (const image of m.situationImages) {
     const url = typeof image === "string" ? image : image?.url ?? image?.origin;
