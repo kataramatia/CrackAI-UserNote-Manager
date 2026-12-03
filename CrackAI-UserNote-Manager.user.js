@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.3
+// @version       1.0.4
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -22,7 +22,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.3", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.4", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -435,14 +435,30 @@ async function canonical(rows) {
   const turns = [],
     users = [],
     intro = [];
+  const knownIds = new Set(rows.map(m => m.id));
   let user = null,
     replies = [],
     context = [];
   async function flush(next) {
     if (!user) return;
-    const chosen = selectedReply(replies, next);
+    let chosen;
+    try {
+      chosen = selectedReply(replies, next);
+    } catch (e) {
+      if (e.code !== "branch") throw e;
+      throw new AppError(`${e.message} (수집 구간 입력 ${users.length}번째, 응답 후보 ${replies.filter(m => !m.disabled).length}개)`, "branch");
+    }
     if (!chosen.length) return;
-    check(chosen.every(m => !m.turn || !user.turn || m.turn === user.turn || m.parent === user.id || m.continued), "유저 입력과 응답의 턴 ID가 일치하지 않습니다.", "branch");
+    // Crack can assign a different turnId to every message. Group by ordered
+    // user boundaries and explicit adoption evidence, not equality of turnId.
+    // Keep turnId in the raw/hash for change detection. If a known explicit
+    // parent contradicts this group, do not silently attach a foreign reply.
+    const allowedParents = new Set([user.id]);
+    for (const m of chosen) {
+      check(!m.parent || !knownIds.has(m.parent) || allowedParents.has(m.parent),
+        `응답의 명시적 연결이 현재 유저 입력과 충돌합니다. (수집 구간 입력 ${users.length}번째)`, "branch");
+      allowedParents.add(m.id);
+    }
     check(user.ready && chosen.every(m => m.ready && nonempty(m.text) || m.ready && m.links.length), "이전 응답이 아직 완료되지 않았습니다.", "race");
     const messages = [...context, user, ...chosen].map(m => ({
       id: m.id,
