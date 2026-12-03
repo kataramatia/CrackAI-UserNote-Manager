@@ -1,4 +1,4 @@
-# CrackAI UserNote Manager v1.0.4
+# CrackAI UserNote Manager v1.0.5
 
 크랙 채팅방에서 RP 지시문 프리셋을 고르고, 채택된 대화를 장기 기억으로 남겨 최대 2,000자의 유저노트를 만드는 Chrome용 Tampermonkey 스크립트입니다. 마지막 단계에서 복사한 텍스트를 크랙 유저노트에 직접 붙여넣습니다.
 
