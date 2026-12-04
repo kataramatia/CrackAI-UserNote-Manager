@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.15
+// @version       1.0.16
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -23,7 +23,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.15", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.16", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -984,7 +984,7 @@ function instruction(stage, cfg, extra = "") {
 
 // 41-api.js
 const sessionSecrets = new Map();
-const SANDBOX_SETUP_NOTICE = "Tampermonkey 대시보드 → 설정(Settings) → 설정 모드(Config Mode)를 고급(Advanced)으로 변경 → 보안(Security) → Sandbox Mode를 All로 변경한 뒤 저장하고 크랙 채팅방을 새로고침하세요.";
+const SANDBOX_SETUP_NOTICE = "Tampermonkey 대시보드 → 설정(Settings) → 설정 모드(Config Mode)를 상급자(Advanced)으로 변경 → 보안(Security) → Sandbox Mode를 All로 변경한 뒤 저장하고 크랙 채팅방을 새로고침하세요.";
 const LOCAL_MODE_NOTICE = "현재 로컬 모드(raw)입니다. 프리셋·기억·백업과 로컬 유저노트 생성은 가능하지만, API 키 등록·자동 요약·AI 압축·의미 검증에는 격리 실행이 필요합니다. " + SANDBOX_SETUP_NOTICE + " 새로고침 후에도 로컬 모드라면 설정 → 진단 기록에서 실행 모드를 확인하세요.";
 let injectionContext;
 function managerWorld() {
