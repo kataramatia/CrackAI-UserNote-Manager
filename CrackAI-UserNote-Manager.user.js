@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.14
+// @version       1.0.15
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -23,7 +23,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.14", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.15", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -984,7 +984,8 @@ function instruction(stage, cfg, extra = "") {
 
 // 41-api.js
 const sessionSecrets = new Map();
-const LOCAL_MODE_NOTICE = "이 탭은 페이지 실행 모드입니다. 프리셋·기억·백업과 로컬 유저노트 생성을 사용할 수 있습니다. 개인 키를 사용하는 AI 작업은 격리 실행이 필요합니다.";
+const SANDBOX_SETUP_NOTICE = "Tampermonkey 대시보드 → 설정(Settings) → 설정 모드(Config Mode)를 고급(Advanced)으로 변경 → 보안(Security) → Sandbox Mode를 All로 변경한 뒤 저장하고 크랙 채팅방을 새로고침하세요.";
+const LOCAL_MODE_NOTICE = "현재 로컬 모드(raw)입니다. 프리셋·기억·백업과 로컬 유저노트 생성은 가능하지만, API 키 등록·자동 요약·AI 압축·의미 검증에는 격리 실행이 필요합니다. " + SANDBOX_SETUP_NOTICE + " 새로고침 후에도 로컬 모드라면 설정 → 진단 기록에서 실행 모드를 확인하세요.";
 let injectionContext;
 function managerWorld() {
   if (injectionContext) return injectionContext.world;
@@ -1004,7 +1005,7 @@ function managerStorage() {
   check(typeof GM_getValue === "function" && typeof GM_setValue === "function" && typeof GM_deleteValue === "function" && typeof GM_xmlhttpRequest === "function", "Tampermonkey 권한이 누락되었습니다. 스크립트 설치 상태를 확인하세요.", "key");
 }
 function secureStorage() {
-  check(privateWorld(), "개인 API 키 접근에는 확인된 격리 실행이 필요합니다.", "key");
+  check(privateWorld(), "개인 API 키 접근에는 확인된 격리 실행이 필요합니다. " + SANDBOX_SETUP_NOTICE, "key");
   managerStorage();
 }
 function vault(account) {
@@ -3691,7 +3692,7 @@ class ManagerUI {
     const top = el("div", undefined, "spread");
     top.append(title, checkLabel("자동 요약", toggle));
     c.append(top);
-    if (managerWorld() === "raw") c.append(el("p", LOCAL_MODE_NOTICE, "muted"));
+    if (managerWorld() === "raw") c.append(el("p", LOCAL_MODE_NOTICE, "warn"));
     const info = [cfg.interval + "턴 주기", "미처리 확정 " + waiting + "턴", "채택 대기 " + pendingCount(r) + "턴"];
     if (r.lastSummary) info.push("마지막 요약 " + new Date(r.lastSummary).toLocaleString("ko-KR"));
     c.append(el("p", info.join(" · "), "muted"));
@@ -4418,7 +4419,7 @@ async function backupSettings(ui, c, r, cfg) {
     }
   });
   reset.disabled = !privateWorld();
-  if (reset.disabled) reset.title = "API 키까지 삭제하는 초기화에는 격리 실행이 필요합니다.";
+  if (reset.disabled) reset.title = "API 키까지 삭제하는 초기화에는 격리 실행이 필요합니다. " + SANDBOX_SETUP_NOTICE;
   clean.append(reset);
 }
 async function settingsPanel(ui, c, r, cfg) {
@@ -4440,6 +4441,7 @@ async function settingsPanel(ui, c, r, cfg) {
   const f = sub(c, "진단 기록");
   const mode = managerWorld();
   if (mode) f.append(el("p", "Tampermonkey 실행 모드 " + mode + " · " + (privateWorld() ? "개인 키 사용 가능" : "로컬 기능 사용"), "muted"));
+  if (mode === "raw") f.append(el("p", SANDBOX_SETUP_NOTICE, "warn"));
   const logs = await ui.db.by("logs", "account", r.account);
   const entries = logs.sort((a, b) => b.time - a.time).slice(0, 40).map(x => {
     const stage = x.stage === "test" ? "연결 테스트" : STAGES[x.stage];
