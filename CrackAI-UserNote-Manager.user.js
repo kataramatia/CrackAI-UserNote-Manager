@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.12
+// @version       1.0.13
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -22,7 +22,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.12", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.13", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -3268,6 +3268,60 @@ function sub(parent, label, open = false, key = label) {
   parent.append(f.box);
   return f.body;
 }
+// Separate the last generation's immutable exclusion record from current preferences.
+function memoryOutputStatus(m, omitted) {
+  if (m.excluded) return "사용자 제외";
+  if (m.mode !== NORMAL) return omitted ? "다음 생성 필수 포함" : "";
+  if (m.restored) return omitted ? "복원 완료 · 다음 생성 필수 포함" : "자동 제외 방지";
+  return omitted ? "출력 제외" : "";
+}
+function exclusionView(room, memories = memoryView(room)) {
+  const last = room.notes[0];
+  const ids = new Set(last?.excluded ?? []);
+  const rows = memories.filter(m => ids.has("m:" + m.id)).map(m => ({
+    memory: m,
+    pending: !m.excluded && (m.mode !== NORMAL || !!m.restored),
+    status: memoryOutputStatus(m, true)
+  }));
+  const pending = rows.filter(x => x.pending).length;
+  const unavailable = ids.size - rows.length;
+  const omitted = rows.length - pending;
+  const title = [omitted ? "기억 " + omitted + "개 제외됨" : "", pending ? "기억 " + pending + "개 복원 예정" : "", unavailable ? "이전 기록 " + unavailable + "개 (현재 기억 없음)" : ""].filter(Boolean).join(" · ");
+  return {last, rows, pending, omitted, unavailable, title};
+}
+function setExcludedRestoration(room, noteId, id, restore) {
+  check(!room.job, "작업이 끝난 뒤 복원 설정을 변경하세요.", "busy");
+  const last = room.notes[0];
+  check(last?.id === noteId && last.excluded.includes("m:" + id), "제외 기록이 변경되었습니다. 다시 확인하세요.", "stale");
+  const m = memoryView(room).find(v => v.id === id);
+  check(m && m.mode === NORMAL, "기억 또는 보호 설정이 변경되었습니다. 다시 확인하세요.", "stale");
+  if (!restore) check(m.restored && !m.excluded, "복원 설정이 변경되었습니다. 다시 확인하세요.", "stale");
+  // changeMemory appends edited manual entries; a flag-only action must not reorder them.
+  const manualIndex = room.manual.findIndex(v => v.id === id);
+  changeMemory(room, id, restore ? {restored:true, excluded:false} : {restored:false});
+  if (manualIndex >= 0) room.manual.splice(manualIndex, 0, room.manual.pop());
+}
+function showExcludedMemories(parent, room, memories, manager, busy) {
+  const state = exclusionView(room, memories);
+  if (!state.title) return;
+  const f = sub(parent, state.title, false, "excluded");
+  if (state.pending) f.append(el("p", "복원 설정이 저장되었습니다. 기존 생성본은 그대로이며 다음 생성부터 반영됩니다.", "muted"));
+  for (const {memory:m, pending, status} of state.rows) {
+    const line = el("div", undefined, "card");
+    line.append(el("p", m.text));
+    if (pending || m.excluded) line.append(el("p", status, "muted"));
+    if (m.mode === NORMAL) {
+      const action = manager.act(pending ? "복원 취소" : "복원 · 다음 출력에 포함", async () => {
+        await manager.change(x => setExcludedRestoration(x, state.last.id, m.id, !pending));
+        manager.say(pending ? "복원 취소 · 일반 자동 선별 대상으로 변경했습니다." : "복원 완료 · 다음 생성에 필수 포함됩니다.");
+      });
+      action.disabled = busy;
+      line.append(action);
+    }
+    f.append(line);
+  }
+  if (state.unavailable) f.append(el("p", "현재 없는 기억은 이전 생성 기록에만 남아 있어 복원할 수 없습니다.", "muted"));
+}
 function jobPresentation(r, engine) {
   const busy=!!(r.job || engine.busy);
   const p=engine.progress;
@@ -3547,7 +3601,7 @@ class ManagerUI {
       omitted = new Set(last?.excluded ?? []);
     for (const m of memories) {
       const line = el("div", undefined, "card");
-      line.append(el("small", [m.origin, m.kind, "중요도 " + m.importance, m.mode === "fixed" ? "고정" : m.mode === "protected" ? "보호" : "", m.excluded || omitted.has("m:" + m.id) ? "출력 제외" : ""].filter(Boolean).join(" · ")), el("p", m.text), this.act("편집", () => this.go("mem", {
+      line.append(el("small", [m.origin, m.kind, "중요도 " + m.importance, m.mode === "fixed" ? "고정" : m.mode === "protected" ? "보호" : "", memoryOutputStatus(m, omitted.has("m:" + m.id))].filter(Boolean).join(" · ")), el("p", m.text), this.act("편집", () => this.go("mem", {
         id: m.id
       })));
       mem.append(line);
@@ -3627,15 +3681,7 @@ class ManagerUI {
         id: last.id
       }))));
     } else c.append(el("p", last ? "프리셋이나 기억이 바뀌었습니다. 새로 생성해 주세요." : "생성한 유저노트가 여기에 표시됩니다.", "muted"));
-    if (last?.excluded.length) {
-      const f = sub(c, "기억 " + last.excluded.length + "개 제외됨", false, "excluded");
-      for (const m of memories.filter(v => omitted.has("m:" + v.id))) {
-        f.append(el("p", m.text), this.act("복원 · 다음 출력에 포함", () => this.change(x => changeMemory(x, m.id, {
-          restored: true,
-          excluded: false
-        }))));
-      }
-    }
+    showExcludedMemories(c, r, memories, this, job.busy);
     if (r.notes.length) c.append(this.act("생성 이력", () => this.go("history")));
     if (r.lastSummary) {
       const costs = await usageReport(this.db, r.account, r.id, cfg);
@@ -3731,7 +3777,7 @@ class ManagerUI {
       imp = selectBox([1, 2, 3, 4, 5].map(n => [String(n), String(n)]), String(m?.importance ?? 3)),
       mode = selectBox([["normal", "일반"], ["protected", "보호 · 압축 가능, 포함 필수"], ["fixed", "고정 · 원문 그대로 포함"]], m?.mode ?? "normal"),
       omit = input(m?.excluded ?? false, "checkbox");
-    const keep = input(!!(m && (m.excluded || m.restored || r.notes[0]?.excluded.includes("m:" + m.id))), "checkbox");
+    const keep = input(!!m?.restored, "checkbox");
     c.append(field("기억 내용", t), field("중요도", imp), field("출력 방식", mode), checkLabel("최종 출력에서 제외", omit), checkLabel("일반 기억의 자동 제외 방지", keep), this.act("저장", async () => {
       check(nonempty(t.value), "내용을 입력하세요.");
       check(!omit.checked || mode.value === "normal", "보호·고정 기억은 제외할 수 없습니다.");
