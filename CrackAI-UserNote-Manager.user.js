@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.19
+// @version       1.0.20
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -23,7 +23,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.19", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.20", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -174,7 +174,7 @@ const DIAG_PHASES = new Set([
   "ui.guard", "ui.action", "ui.reload", "ui.handle", "ui.key-frame", "ui.model-list", "ui.connection", "connection.security", "connection.model", "connection.request",
   "start.permissions", "start.database", "start.identify", "start.ensure", "start.lock", "start.render", "poll.refresh", "poll.hold",
   "db.open", "db.transaction", "db.request", "db.clone", "db.callback", "db.commit", "db.settings", "db.edit", "db.logs", "db.cleanup",
-  "lock.request", "lock.callback", "work.setup", "work.guard", "work.settings", "work.room", "work.job", "work.action", "work.cleanup",
+  "lock.request", "lock.callback", "lock.acquire", "lock.renew", "lock.release", "lock.fence", "work.setup", "work.guard", "work.settings", "work.room", "work.job", "work.action", "work.cleanup",
   "api.key", "api.prepare", "api.guard", "api.ledger", "api.network", "api.response", "api.gm-request", "api.gm-response",
   "probe.idb", "probe.locks", "probe.gzip", "probe.cleanup", "probe.hash", "probe.blob", "probe.css", "crypto.local", "db.upgrade", "db.keepalive", "db.blob", "lock.realm", "lock.confirm", "gzip.local", "gzip.native", "gzip.decode", "ui.render", "poll.read"
 ]);
@@ -265,7 +265,7 @@ function diagnosticEnvironment() {
   const features = {IndexedDB: typeof indexedDB !== "undefined", WebLocks: !!nav?.locks, CompressionStream: typeof CompressionStream === "function", DecompressionStream: typeof DecompressionStream === "function", structuredClone: typeof globalThis.structuredClone === "function", Clipboard: !!nav?.clipboard, AbortSignalAny: typeof globalThis.AbortSignal?.any === "function"};
   return ["UserNote Manager " + RELEASE.version, "Browser: " + (match?.[0] ?? "unknown"), "Tampermonkey: " + (typeof gmVersion === "string" && /^\d+(?:\.\d+){0,5}$/.test(gmVersion) ? gmVersion : "unknown"), "Sandbox: " + (["raw", "dom", "js"].includes(world) ? world : "unknown"), ...Object.entries(features).map(([k,v]) => k + ": " + (v ? "OK" : "unavailable"))].join("\n");
 }
-const DIAGNOSTIC_CODES = new Set(["input", "storage", "stale", "race", "cancel", "busy", "raw", "backup", "branch", "key", "model", "net", "identity", "schema", "format", "refusal", "limit", "semantic", "isolation", "firefox-xray", "realm-access", "probe-timeout", "ui-contrast", "consent", "internal", ...Object.values(NATIVE_ERRORS).map(x => x[0])]);
+const DIAGNOSTIC_CODES = new Set(["input", "storage", "stale", "race", "cancel", "busy", "raw", "backup", "branch", "key", "model", "net", "identity", "schema", "format", "refusal", "limit", "semantic", "isolation", "firefox-xray", "realm-access", "lock-lost", "probe-timeout", "ui-contrast", "consent", "internal", ...Object.values(NATIVE_ERRORS).map(x => x[0])]);
 function safeDiagnosticLine(x) {
   const code = DIAGNOSTIC_CODES.has(x.code) ? x.code : "other";
   const base = [code, typeof x.stage === "string" && (Object.hasOwn(STAGES, x.stage) || x.stage === "test") ? x.stage : "", typeof x.provider === "string" && Object.hasOwn(PROVIDERS, x.provider) ? x.provider : "", Number.isInteger(x.http) && x.http >= 100 && x.http <= 599 ? "HTTP " + x.http : ""].filter(Boolean).join(" · ");
@@ -274,7 +274,7 @@ function safeDiagnosticLine(x) {
   return [base, SAFE_ERROR_NAMES.has(x.errorName) ? "Exception: " + x.errorName : "", DIAG_OPERATIONS.has(x.operation) ? "Operation: " + x.operation : "", phases.length ? "Path: " + phases.join(" > ") : "", frames.length ? "Frames: " + frames.join(" / ") : "", x.logFailed === true ? "Log persistence: FAILED (memory only)" : ""].filter(Boolean).join("\n");
 }
 function diagnosticReport(logs = [], probes = []) {
-  return diagnosticEnvironment() + "\n호환 경로: " + (firefoxRealm() ? "Firefox 격리 전용" : "기본") + "\n\n실제 기능 검사 (수동):\n" + (probes.filter(x => ["IndexedDB", "WebLocks", "GZIP", "SHA-256", "Blob 저장", "버튼 색상"].includes(x.name)).map(x => x.name + ": " + (x.ok === true ? "PASS" : "FAIL\n" + safeDiagnosticLine(x))).join("\n") || "미실행") + "\n\n최근 오류(안전한 코드·단계·위치만):\n" + (logs.slice(0, 40).map(safeDiagnosticLine).join("\n\n") || "없음");
+  return diagnosticEnvironment() + "\n호환 경로: " + (firefoxRealm() ? "Firefox 격리 전용" : "기본") + "\n작업 잠금: " + (firefoxBrowser() ? "IndexedDB 임대 잠금" : "Web Locks") + "\n\n실제 기능 검사 (수동):\n" + (probes.filter(x => ["IndexedDB", "WebLocks", "IndexedDB 잠금", "GZIP", "SHA-256", "Blob 저장", "버튼 색상"].includes(x.name)).map(x => x.name + ": " + (x.ok === true ? "PASS" : "FAIL\n" + safeDiagnosticLine(x))).join("\n") || "미실행") + "\n\n최근 오류(안전한 코드·단계·위치만):\n" + (logs.slice(0, 40).map(safeDiagnosticLine).join("\n\n") || "없음");
 }
 // Memory fallback is independent of IndexedDB and bounded. No source text.
 class DiagnosticBuffer {
@@ -1038,7 +1038,13 @@ class LocalDB {
   constructor(db) {
     this.db = db;
   }
-  async tx(names, mode, fn) {
+  async tx(names, mode, fn, {leaseMaintenance = false} = {}) {
+    // Include the lease records in the SAME readwrite transaction as protected
+    // writes. A suspended, expired owner cannot commit after another tab takes
+    // the lease. No change to Chrome transactions or the existing schema.
+    const fences = !leaseMaintenance && mode === "readwrite" && firefoxBrowser()
+      ? activeRoomLeases(this.db.name) : [];
+    if (fences.length && !names.includes("settings")) names = [...names, "settings"];
     const t = diagSync("db.transaction", () => this.db.transaction(names, mode));
     const finished = new Promise((ok, no) => {
       t.oncomplete = () => ok();
@@ -1049,7 +1055,18 @@ class LocalDB {
     let bridge;
     try {
       if (firefoxRealm()) bridge = transactionBridge(t, names[0]);
-      const run=diagStep("db.callback", () => fn(name => bridge ? bridge.store(name) : t.objectStore(name)));
+      const run=diagStep("db.callback", () => {
+        const store = name => bridge ? bridge.store(name) : t.objectStore(name);
+        if (!fences.length) return fn(store);
+        return (async()=>{
+          await diagStep("lock.fence", () => fenceRoomLeases(fences, store));
+          const value = await fn(store);
+          // A transaction may outlast the local lease while a tab is suspended.
+          // Recheck before allowing the transaction to commit.
+          await diagStep("lock.fence", () => fenceRoomLeases(fences, store));
+          return value;
+        })();
+      });
       // Abort may happen before a pending request callback can reach our realm.
       const aborted=finished.then(()=>new Promise(()=>{}));
       const result=await Promise.race([run,aborted]);
@@ -1205,14 +1222,18 @@ function lockName(id) {
   return "crackai-usernote-manager/room/" + id;
 }
 async function roomLock(id, fn, wait = false) {
+  // Use the same locking protocol for every Firefox tab, including raw mode.
+  // Chrome and other browsers keep their existing native Web Locks path.
+  if (firefoxBrowser()) return diagStep("lock.request",()=>idbRoomLock(id,fn,wait));
   check(navigator.locks, "브라우저의 Web Locks가 필요합니다.", "storage");
-  if (firefoxRealm()) return diagStep("lock.request",()=>firefoxRoomLock(lockName(id),fn,wait));
   return diagStep("lock.request", () => navigator.locks.request(lockName(id), {
     mode: "exclusive",
     ifAvailable: !wait
   }, lock => lock ? diagStep("lock.callback", fn) : null));
 }
 
+// Historical v1.0.19 compatibility attempt; retained for regression tests only.
+// No production path calls this helper in v1.0.20.
 // Bugzilla 1873028: the lower-privileged native lock consumer cannot access
 // .then on a privileged async callback result. Return an Xray-visible browser
 // Promise resolving only undefined. Never pass job results or keys into it.
@@ -1273,6 +1294,30 @@ async function probeIDB() {
   }
 }
 async function probeLocks() {
+  if (firefoxBrowser()) {
+    const name=DB_NAME+"/diagnostic/lock/"+uid();
+    let db, failure;
+    try {
+      db=await openDB(name);
+      const id="fixture/r", key=roomLeaseKey(id);
+      const result=await idbRoomLock(id, async lease => {
+        // A second connection, independent token and real transaction must
+        // observe the held lease, not merely a same-tab JS flag.
+        const contender=await openDB(name);
+        try {
+          const blocked=await changeRoomLease(contender,key,"acquire","fixture-other");
+          check(!blocked.ok,"동시 작업 잠금 검사 실패","storage");
+          await renewRoomLease(lease);
+          await db.ensure({id,account:"fixture",roomId:"r",title:"fixture"});
+          return true;
+        } finally {contender.db.close();}
+      },false,{dbName:name});
+      check(result===true && !await db.get("settings",key),"잠금 해제 검사 실패","storage");
+      check(await idbRoomLock(id,()=>true,false,{dbName:name})===true,"잠금 재획득 검사 실패","storage");
+      return;
+    } catch(e) {failure=e;throw e;}
+    finally {try{db?.db.close();await diagStep("probe.cleanup",()=>request(indexedDB.deleteDatabase(name)));}catch(e){if(!failure)throw e;}}
+  }
   let entered = false;
   const id = "diagnostic/" + uid();
   const result = await roomLock(id, async () => {
@@ -1323,7 +1368,7 @@ async function probeButtonColors() {
     }
   }finally{ui.disconnect();ui.host.remove();}
 }
-async function runLocalProbes(probes = [["IndexedDB", "probe.idb", probeIDB], ["WebLocks", "probe.locks", probeLocks], ["GZIP", "probe.gzip", probeGzip], ["SHA-256", "probe.hash", probeHash], ["Blob 저장", "probe.blob", probeBlobStore], ["버튼 색상", "probe.css", probeButtonColors]], onResult = () => {}) {
+async function runLocalProbes(probes = [["IndexedDB", "probe.idb", probeIDB], [firefoxBrowser() ? "IndexedDB 잠금" : "WebLocks", "probe.locks", probeLocks], ["GZIP", "probe.gzip", probeGzip], ["SHA-256", "probe.hash", probeHash], ["Blob 저장", "probe.blob", probeBlobStore], ["버튼 색상", "probe.css", probeButtonColors]], onResult = () => {}) {
   const results = [];
   for (const [name, phase, fn] of probes) {
     let item;
@@ -1332,6 +1377,149 @@ async function runLocalProbes(probes = [["IndexedDB", "probe.idb", probeIDB], ["
     results.push(item); onResult([...results]);
   }
   return results;
+}
+
+
+// 32-room-lease.js
+// Firefox-only transactional room leases. Store in the existing settings
+// object store with a reserved non-account key. No schema upgrade, no page
+// realm Promise, no Web Locks, no keys or chat contents in lease records.
+const LEASE_TTL = 300000;
+const LEASE_HEARTBEAT = 20000;
+const localRoomLeases = new Map();
+const roomLeaseKey = id => "__unm_room_lock__/" + id;
+const leaseMapKey = (name,id) => JSON.stringify([name,id]);
+function activeRoomLeases(name) {
+  return [...localRoomLeases.values()].filter(l => l.dbName === name);
+}
+function lockLost() {
+  return new AppError("작업 잠금이 만료되었거나 다른 탭으로 넘어갔습니다. 작업을 중단했습니다. 새로고침 후 다시 시도하세요.", "lock-lost");
+}
+function assertLeaseAlive(lease, now = Date.now()) {
+  if (lease.lost || lease.expires <= now) throw lockLost();
+}
+function validLeaseRecord(record) {
+  return !!record && typeof record.owner === "string" && Number.isFinite(record.expires);
+}
+// Pure decision, used only inside a serialized readwrite transaction. No
+// reclaim of an unexpired owner; an expired owner cannot renew itself.
+function leaseDecision(record, op, owner, now, ttl = LEASE_TTL) {
+  if (op === "acquire") {
+    if (validLeaseRecord(record) && record.expires > now) return {ok:false};
+    return {ok:true, expires:now + ttl, write:true};
+  }
+  if (!validLeaseRecord(record) || record.owner !== owner) return {ok:false};
+  if (op === "release") return {ok:true, remove:true};
+  if (record.expires <= now) return {ok:false};
+  if (op === "renew") return {ok:true, expires:now+ttl, write:true};
+  throw new AppError("알 수 없는 작업 잠금 요청입니다.", "internal");
+}
+async function changeRoomLease(db, key, op, owner, clock = Date.now, ttl = LEASE_TTL) {
+  return db.tx(["settings"], "readwrite", async s => {
+    const store=s("settings"), record=await request(store.get(key));
+    const d=leaseDecision(record,op,owner,clock(),ttl);
+    if (d.write) await request(store.put({id:key,owner,expires:d.expires}));
+    if (d.remove) await request(store.delete(key));
+    return d;
+  }, {leaseMaintenance:true});
+}
+// Check both the owner token and expiry against the record that is locked by
+// the current data-write transaction. A new owner cannot claim until commit.
+async function fenceRoomLeases(leases, store, clock = Date.now) {
+  for (const l of leases) {
+    assertLeaseAlive(l,clock());
+    const record=await request(store("settings").get(l.key));
+    if (!validLeaseRecord(record) || record.owner !== l.owner || record.expires <= clock()) throw lockLost();
+    assertLeaseAlive(l,clock());
+  }
+}
+function markLeaseLost(l) {
+  if (l.lost) return;
+  l.lost=true;
+  try {l.onLost?.();} catch {}
+}
+function renewRoomLease(l) {
+  if (l.pending) return l.pending;
+  l.pending=(async()=>{
+    try {
+      assertLeaseAlive(l,l.clock());
+      const d=await diagStep("lock.renew",()=>changeRoomLease(l.db,l.key,"renew",l.owner,l.clock,l.ttl));
+      if (!d.ok || d.expires <= l.clock() || l.lost) throw lockLost();
+      l.expires=d.expires;
+    } catch(e) {
+      markLeaseLost(l);
+      throw tagError(e,"lock.renew");
+    }
+  })().finally(()=>{l.pending=null;});
+  return l.pending;
+}
+async function verifyRoomLease(id) {
+  if (!firefoxBrowser()) return;
+  const l=localRoomLeases.get(leaseMapKey(DB_NAME,id));
+  // Used by jobs only after roomLock has granted a lease.
+  check(l,"작업 잠금이 없습니다. 새로고침 후 다시 시도하세요.","lock-lost");
+  await renewRoomLease(l);
+}
+async function idbRoomLock(id, fn, wait=false, {dbName=DB_NAME, open=openDB, clock=Date.now, ttl=LEASE_TTL, heartbeat=LEASE_HEARTBEAT, token=uid, sleep=delay}={}) {
+  const mapKey=leaseMapKey(dbName,id), key=roomLeaseKey(id), owner=token();
+  let db, l, timer, primary;
+  try {
+    // Same-tab reentry must never run twice either. Check again after open and
+    // acquisition; two concurrent contenders serialize in IDB regardless.
+    if (localRoomLeases.has(mapKey) && !wait) return null;
+    db=await diagStep("lock.acquire",()=>open(dbName));
+    for (;;) {
+      if (localRoomLeases.has(mapKey)) {
+        if (!wait) return null;
+      } else {
+        const d=await diagStep("lock.acquire",()=>changeRoomLease(db,key,"acquire",owner,clock,ttl));
+        if (d.ok) {
+          l={db,dbName,key,owner,expires:d.expires,clock,ttl,lost:false,pending:null,onLost:null};
+          localRoomLeases.set(mapKey,l);
+          break;
+        }
+        if (!wait) return null;
+      }
+      await sleep(250);
+    }
+    assertLeaseAlive(l,clock());
+    // All work stays in the userscript realm. Timer renewals are serialized,
+    // and any failure invalidates the lease, aborts AI work, and blocks writes.
+    timer=setInterval(()=>{renewRoomLease(l).catch(()=>{});},heartbeat);
+    const result=await diagStep("lock.callback",()=>fn(l));
+    assertLeaseAlive(l,clock());
+    // Verify ownership again even when the timer was throttled.
+    await renewRoomLease(l);
+    return result;
+  } catch(e) {primary=e;throw e;}
+  finally {
+    clearInterval(timer);
+    try {
+      if (l) {
+        if (l.pending) await l.pending.catch(()=>{});
+        // Never delete another owner's record, even after lease expiration.
+        await diagStep("lock.release",()=>changeRoomLease(db,key,"release",owner,clock,ttl));
+      }
+    } catch(e) {if (!primary) throw e;}
+    finally {
+      if (l && localRoomLeases.get(mapKey)===l) localRoomLeases.delete(mapKey);
+      db?.db.close();
+    }
+  }
+}
+
+// Only call while holding the room's actual lock. If another tab still owns
+// it, roomLock returns null and the existing job is left completely untouched.
+async function recoverInterruptedJob(db,id) {
+  return roomLock(id, async()=>{
+    const r=await db.get("rooms",id);
+    if(r?.job) await db.edit(id,x=>{
+      x.job=null;
+      x.paused=true;
+      x.hold="중단된 작업이 있습니다. 저장된 구간을 확인하고 재개하세요.";
+    });
+    return true;
+  });
 }
 
 
@@ -2343,13 +2531,15 @@ class RoomEngine {
     this.active = ctl;
     try {
       diagSync("work.setup", () => this.notify());
-      return await roomLock(this.ctx.id, async () => {
+      return await roomLock(this.ctx.id, async lease => {
+        if (lease) lease.onLost = () => ctl.abort();
         diagSync("work.guard", () => this.guard());
         const id = uid(),
           saved = await diagStep("work.settings", () => this.db.settings(this.ctx.account));
         let r = await diagStep("work.room", () => this.db.get("rooms", this.ctx.id));
         if (auto && (!r.auto || r.paused || r.hold)) return;
         const guard = async () => {
+          if (lease) await verifyRoomLease(this.ctx.id);
           abortCheck(ctl.signal);
           this.guard();
           const current = await this.db.get("rooms", r.id);
@@ -5113,6 +5303,7 @@ async function startManager() {
     ui,
     app;
   let nextPoll = 0,
+    nextRecovery = 0,
     backoff = 0,
     changing = false,
     lastActivity = Date.now(),
@@ -5144,6 +5335,7 @@ async function startManager() {
     path = currentPath;
     token = currentToken;
     nextPoll = 0;
+    nextRecovery = 0;
     backoff = 0;
     const route = chatRoute(path);
     if (!route) {
@@ -5210,10 +5402,20 @@ async function startManager() {
       const engine = active,
         page = app;
       if (!engine || !page || !engine.current()) return;
-      const r = await diagStep("poll.read",()=>db.get("rooms", engine.ctx.id));
+      let r = await diagStep("poll.read",()=>db.get("rooms", engine.ctx.id));
       if (!r) {
         await attach(true);
         return;
+      }
+      // After a crashed Firefox tab its lease may still be live at startup.
+      // Retry periodically so stale job flags do not disable the UI forever.
+      // Never clear a running owner's job; acquire the same lease first.
+      if (firefoxBrowser() && r.job && !engine.busy && Date.now() >= nextRecovery) {
+        nextRecovery=Date.now()+LEASE_HEARTBEAT;
+        if (await diagStep("start.lock",()=>recoverInterruptedJob(db,r.id))) {
+          r=await diagStep("poll.read",()=>db.get("rooms",engine.ctx.id));
+          if (!r || !engine.current()) return;
+        }
       }
       if (r.job?.cancel) engine.active?.abort();
       await diagStep("ui.render",()=>page.reload());
