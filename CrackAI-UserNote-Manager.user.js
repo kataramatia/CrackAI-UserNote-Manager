@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.17
+// @version       1.0.18
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -23,7 +23,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.17", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.18", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -163,24 +163,77 @@ const NATIVE_ERRORS = Object.freeze({
   SyntaxError: ["syntax", "데이터 또는 코드의 형식 오류입니다. 진단 기록을 확인하세요."],
   UnknownError: ["storage-unknown", "브라우저 내부 오류가 발생했습니다. 진단 기록을 확인하세요."]
 });
+const DIAG_PHASES = new Set([
+  "ui.guard", "ui.action", "ui.reload", "ui.handle", "ui.key-frame", "ui.model-list", "ui.connection", "connection.security", "connection.model", "connection.request",
+  "start.permissions", "start.database", "start.identify", "start.ensure", "start.lock", "start.render", "poll.refresh", "poll.hold",
+  "db.open", "db.transaction", "db.request", "db.clone", "db.callback", "db.commit", "db.settings", "db.edit", "db.logs", "db.cleanup",
+  "lock.request", "lock.callback", "work.setup", "work.guard", "work.settings", "work.room", "work.job", "work.action", "work.cleanup",
+  "api.key", "api.prepare", "api.guard", "api.ledger", "api.network", "api.response", "api.gm-request", "api.gm-response",
+  "probe.idb", "probe.locks", "probe.gzip", "probe.cleanup"
+]);
+const DIAG_OPERATIONS = new Set(["connection", "summary", "final", "settings", "model-list", "key", "startup", "poll", "main", "scope", "mem", "preset", "edit", "history", "diagnostics", "other"]);
+const errorTraces = new WeakMap();
+const apiErrorContext = new WeakMap();
+function tagAPIError(e, provider, stage) {
+  try { if (typeof e === "object" && e !== null) apiErrorContext.set(e,{provider,stage}); } catch {}
+  return e;
+}
+function errorProperty(e, key) { try { return e?.[key]; } catch { return undefined; } }
+function appError(e) { try { return e instanceof AppError; } catch { return false; } }
+function tagError(e, phase) {
+  if (!DIAG_PHASES.has(phase)) return e;
+  if (e === null || !["object", "function"].includes(typeof e)) e = new Error("Non-object exception");
+  try {
+    const path = errorTraces.get(e) ?? [];
+    if (!path.includes(phase) && path.length < 12) errorTraces.set(e, [phase, ...path]);
+  } catch {}
+  return e;
+}
+function diagSync(phase, fn) { try { return fn(); } catch (e) { throw tagError(e, phase); } }
+async function diagStep(phase, fn) { try { return await fn(); } catch (e) { throw tagError(e, phase); } }
+const SAFE_ERROR_NAMES = new Set(["Error", "InternalError", "DOMException", "AppError", "RangeError", "EvalError", "URIError", ...Object.keys(NATIVE_ERRORS)]);
+const SAFE_STACK_FUNCTIONS = new Set(["request", "localData", "openDB", "tx", "get", "by", "edit", "settings", "changeSettings", "guarded", "append", "timeline", "roomLock", "work", "guard", "ask", "callNetwork", "providerRequest", "secureStorage", "managerStorage", "vault", "refresh", "summarize", "runFinal", "reload", "handle", "act", "error", "attach", "tick", "modelSettings", "modelFields", "protectedKeyField", "load", "digest", "packRaw", "unpackRaw", "diagStep", "diagSync", "onload", "onsuccess"]);
+function safeFrames(e) {
+  // Parse only genuine script/eval frame syntax; never export filenames, URLs,
+  // arbitrary function names, source excerpts, or the error's first message line.
+  const stack = errorProperty(e, "stack");
+  if (typeof stack !== "string") return [];
+  const frames = [];
+  for (const line of stack.slice(0, 16000).split("\n")) {
+    const m = /(?:^\s*at\s+(?:async\s+)?(?:([\w.$]+)\s+\()?|^([\w.$]*)@)(?:[^\n]*?)(?:CrackAI-UserNote-Manager\.user\.js|> eval|<anonymous>|\beval):(\d{1,7}):(\d{1,5})\)?\s*$/.exec(line);
+    if (!m) continue;
+    const fn = (m[1] || m[2] || "").split(".").pop();
+    const frame = (SAFE_STACK_FUNCTIONS.has(fn) ? fn + " " : "script ") + m[3] + ":" + m[4];
+    if (!frames.includes(frame)) frames.push(frame);
+    if (frames.length >= 5) break;
+  }
+  return frames;
+}
 function nativeErrorInfo(e) {
-  if (typeof e?.message === "string" && /XrayWrapper/i.test(e.message) && /cross-origin object|denied|permission/i.test(e.message)) {
+  const message = errorProperty(e, "message"), name = errorProperty(e, "name");
+  if (typeof message === "string" && /XrayWrapper/i.test(message) && /cross-origin object|denied|permission/i.test(message)) {
     return ["firefox-xray", "Firefox 실행 환경 간 객체 접근이 차단되었습니다(XrayWrapper). 최신 스크립트인지 확인하고 진단 정보를 제보하세요."];
   }
-  return Object.hasOwn(NATIVE_ERRORS, e?.name) ? NATIVE_ERRORS[e.name] : ["internal", "예상하지 못한 프로그램 오류가 발생했습니다. 진단 기록을 확인하세요."];
+  if (typeof message === "string" && /permission denied|denied access|not allowed to access|dead object|incompatible receiver/i.test(message)) return ["realm-access", "브라우저 객체 접근이 제한되었습니다. 진단 기록을 확인하세요."];
+  return typeof name === "string" && Object.hasOwn(NATIVE_ERRORS, name) ? NATIVE_ERRORS[name] : ["internal", "예상하지 못한 프로그램 오류가 발생했습니다. 진단 기록을 확인하세요."];
 }
 function displayError(e) {
-  return e instanceof AppError ? e.message : nativeErrorInfo(e)[1];
+  return appError(e) ? errorProperty(e, "message") : nativeErrorInfo(e)[1];
 }
-function diagnostic(e) {
-  const info = {
-    code: e instanceof AppError ? e.code : nativeErrorInfo(e)[0]
-  };
-  // Only this label can contain model-authored prose. Keep it out of local diagnostics.
+function diagnostic(e, operation) {
+  const code = appError(e) ? errorProperty(e, "code") : nativeErrorInfo(e)[0];
+  const info = {code: DIAGNOSTIC_CODES.has(code) ? code : "other"};
   info.detail = info.code === "semantic" ? "정밀 의미 검증에서 항목 간 불일치를 발견했습니다." : displayError(e);
-  if (Object.hasOwn(PROVIDERS, e?.provider)) info.provider = e.provider;
-  if (e?.stage === "test" || Object.hasOwn(STAGES, e?.stage)) info.stage = e.stage;
-  if (Number.isInteger(e?.http) && e.http >= 100 && e.http <= 599) info.http = e.http;
+  let apiContext;
+  try { apiContext = apiErrorContext.get(e); } catch {}
+  const provider = apiContext?.provider ?? errorProperty(e, "provider"), stage = apiContext?.stage ?? errorProperty(e, "stage"), http = errorProperty(e, "http"), name = errorProperty(e, "name");
+  if (typeof provider === "string" && Object.hasOwn(PROVIDERS, provider)) info.provider = provider;
+  if (stage === "test" || typeof stage === "string" && Object.hasOwn(STAGES, stage)) info.stage = stage;
+  if (Number.isInteger(http) && http >= 100 && http <= 599) info.http = http;
+  if (SAFE_ERROR_NAMES.has(name)) info.errorName = name;
+  if (DIAG_OPERATIONS.has(operation)) info.operation = operation;
+  try { info.phases = (errorTraces.get(e) ?? []).filter(x => DIAG_PHASES.has(x)); } catch {}
+  info.frames = safeFrames(e);
   return info;
 }
 // Fixed labels only; no room/account IDs, URLs, chat content, or key material.
@@ -193,12 +246,28 @@ function diagnosticEnvironment() {
   const features = {IndexedDB: typeof indexedDB !== "undefined", WebLocks: !!nav?.locks, CompressionStream: typeof CompressionStream === "function", DecompressionStream: typeof DecompressionStream === "function", structuredClone: typeof globalThis.structuredClone === "function", Clipboard: !!nav?.clipboard, AbortSignalAny: typeof globalThis.AbortSignal?.any === "function"};
   return ["UserNote Manager " + RELEASE.version, "Browser: " + (match?.[0] ?? "unknown"), "Tampermonkey: " + (typeof gmVersion === "string" && /^\d+(?:\.\d+){0,5}$/.test(gmVersion) ? gmVersion : "unknown"), "Sandbox: " + (["raw", "dom", "js"].includes(world) ? world : "unknown"), ...Object.entries(features).map(([k,v]) => k + ": " + (v ? "OK" : "unavailable"))].join("\n");
 }
-const DIAGNOSTIC_CODES = new Set(["input", "storage", "stale", "race", "cancel", "busy", "raw", "backup", "branch", "key", "model", "net", "identity", "schema", "format", "refusal", "limit", "semantic", "isolation", "firefox-xray", "internal", ...Object.values(NATIVE_ERRORS).map(x => x[0])]);
-function diagnosticReport(logs = []) {
-  return diagnosticEnvironment() + "\n\n최근 오류(코드만):\n" + (logs.slice(0, 40).map(x => {
-    const code = DIAGNOSTIC_CODES.has(x.code) ? x.code : "other";
-    return [code, Object.hasOwn(STAGES, x.stage) || x.stage === "test" ? x.stage : "", Object.hasOwn(PROVIDERS, x.provider) ? x.provider : "", Number.isInteger(x.http) && x.http >= 100 && x.http <= 599 ? "HTTP " + x.http : ""].filter(Boolean).join(" · ");
-  }).join("\n") || "없음");
+const DIAGNOSTIC_CODES = new Set(["input", "storage", "stale", "race", "cancel", "busy", "raw", "backup", "branch", "key", "model", "net", "identity", "schema", "format", "refusal", "limit", "semantic", "isolation", "firefox-xray", "realm-access", "probe-timeout", "consent", "internal", ...Object.values(NATIVE_ERRORS).map(x => x[0])]);
+function safeDiagnosticLine(x) {
+  const code = DIAGNOSTIC_CODES.has(x.code) ? x.code : "other";
+  const base = [code, typeof x.stage === "string" && (Object.hasOwn(STAGES, x.stage) || x.stage === "test") ? x.stage : "", typeof x.provider === "string" && Object.hasOwn(PROVIDERS, x.provider) ? x.provider : "", Number.isInteger(x.http) && x.http >= 100 && x.http <= 599 ? "HTTP " + x.http : ""].filter(Boolean).join(" · ");
+  const phases = Array.isArray(x.phases) ? x.phases.filter(v => DIAG_PHASES.has(v)).slice(0,12) : [];
+  const frames = Array.isArray(x.frames) ? x.frames.filter(v => typeof v === "string" && /^(?:[a-zA-Z]+) \d{1,7}:\d{1,5}$/.test(v) && (v.startsWith("script ") || SAFE_STACK_FUNCTIONS.has(v.split(" ")[0]))).slice(0,5) : [];
+  return [base, SAFE_ERROR_NAMES.has(x.errorName) ? "Exception: " + x.errorName : "", DIAG_OPERATIONS.has(x.operation) ? "Operation: " + x.operation : "", phases.length ? "Path: " + phases.join(" > ") : "", frames.length ? "Frames: " + frames.join(" / ") : "", x.logFailed === true ? "Log persistence: FAILED (memory only)" : ""].filter(Boolean).join("\n");
+}
+function diagnosticReport(logs = [], probes = []) {
+  return diagnosticEnvironment() + "\n\n실제 기능 검사 (수동):\n" + (probes.filter(x => ["IndexedDB", "WebLocks", "GZIP"].includes(x.name)).map(x => x.name + ": " + (x.ok === true ? "PASS" : "FAIL\n" + safeDiagnosticLine(x))).join("\n") || "미실행") + "\n\n최근 오류(안전한 코드·단계·위치만):\n" + (logs.slice(0, 40).map(safeDiagnosticLine).join("\n\n") || "없음");
+}
+// Memory fallback is independent of IndexedDB and bounded. No source text.
+class DiagnosticBuffer {
+  constructor() { this.rows = []; }
+  add(info) {
+    const row = {...info}; delete row.detail;
+    this.rows.unshift(row); this.rows.length = Math.min(this.rows.length, 40); return row;
+  }
+  merge(saved = []) {
+    const seen = new Set();
+    return [...this.rows, ...saved].filter(x => { const k = x.id ?? x; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0,40);
+  }
 }
 function el(tag, txt, cls) {
   const n = document.createElement(tag);
@@ -707,14 +776,14 @@ function request(req) {
   return new Promise((ok, no) => {
     req.onsuccess = () => {
       try { ok(localData(req.result)); }
-      catch (e) { no(e); }
+      catch (e) { no(tagError(e, "db.clone")); }
     };
-    req.onerror = () => no(req.error);
+    req.onerror = () => { try { no(tagError(req.error, "db.request")); } catch(e) { no(tagError(e,"db.request")); } };
   });
 }
 function openDB(name = DB_NAME) {
   return new Promise((ok, no) => {
-    const req = indexedDB.open(name, SCHEMA);
+    const req = diagSync("db.open", () => indexedDB.open(name, SCHEMA));
     req.onupgradeneeded = event => {
       const db = req.result,
         tx = req.transaction;
@@ -758,7 +827,7 @@ class LocalDB {
     this.db = db;
   }
   async tx(names, mode, fn) {
-    const t = this.db.transaction(names, mode);
+    const t = diagSync("db.transaction", () => this.db.transaction(names, mode));
     const finished = new Promise((ok, no) => {
       t.oncomplete = ok;
       t.onabort = () => no(t.error ?? new AppError("저장 작업이 취소되었습니다.", "storage"));
@@ -766,8 +835,8 @@ class LocalDB {
     });
     finished.catch(() => {});
     try {
-      const result = await fn(name => t.objectStore(name));
-      await finished;
+      const result = await diagStep("db.callback", () => fn(name => t.objectStore(name)));
+      await diagStep("db.commit", () => finished);
       return result;
     } catch (e) {
       try {
@@ -913,10 +982,70 @@ function lockName(id) {
 }
 async function roomLock(id, fn, wait = false) {
   check(navigator.locks, "브라우저의 Web Locks가 필요합니다.", "storage");
-  return navigator.locks.request(lockName(id), {
+  return diagStep("lock.request", () => navigator.locks.request(lockName(id), {
     mode: "exclusive",
     ifAvailable: !wait
-  }, lock => lock ? fn() : null);
+  }, lock => lock ? diagStep("lock.callback", fn) : null));
+}
+
+
+// 31-diagnostics.js
+// Explicit, local-only diagnostic probes. Never read/write a real room or key.
+function probeDeadline(fn, ms = 8000) {
+  let timer;
+  return Promise.race([Promise.resolve().then(fn), new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new AppError("브라우저 기능 검사 시간이 초과되었습니다.", "probe-timeout")), ms);
+  })]).finally(() => clearTimeout(timer));
+}
+async function probeIDB() {
+  const name = DB_NAME + "/diagnostic/" + uid();
+  let db, failure;
+  try {
+    db = await openDB(name);
+    const ctx = {id:"fixture/r",account:"fixture",roomId:"r",title:"fixture"};
+    await db.ensure(ctx);
+    await db.edit(ctx.id, r => { r.job = {id:"fixture",cancel:false}; r.manual.push({test:true}); });
+    const r = await db.get("rooms", ctx.id);
+    check(r?.job?.id === "fixture" && r.manual[0]?.test === true, "저장 검사 결과 불일치", "storage");
+    await db.changeSettings(ctx.account, c => { c.presets.push({test:true}); });
+    check((await db.settings(ctx.account)).data.presets[0]?.test === true, "설정 저장 검사 결과 불일치", "storage");
+    const messages = [{text:"fixture 😀"}], hash = await digest(messages);
+    await db.append("raw", await packRaw(ctx.id, {key:"fixture",messages,hash}));
+    const raw = await db.get("raw", [ctx.id,"fixture"]);
+    check(JSON.stringify(await unpackRaw(raw)) === JSON.stringify(messages), "압축 원문 저장 검사 결과 불일치", "storage");
+  } catch(e) { failure = tagError(e, "probe.idb"); throw failure; }
+  finally {
+    // Preserve the original failure if cleanup also fails.
+    try {
+      if (db) db.db.close();
+      await diagStep("probe.cleanup", () => request(indexedDB.deleteDatabase(name)));
+    } catch (e) { if (!failure) throw e; }
+  }
+}
+async function probeLocks() {
+  let entered = false;
+  const id = "diagnostic/" + uid();
+  const result = await roomLock(id, async () => {
+    entered = true;
+    const blocked = await roomLock(id, () => true);
+    return {nested:[{ok:blocked === null}]};
+  });
+  check(entered && result?.nested?.[0]?.ok === true, "동시 작업 잠금 검사 실패", "storage");
+}
+async function probeGzip() {
+  const messages = [{text:"한글 😀 fixture"}], hash = await digest(messages);
+  const raw = await packRaw("fixture", {key:"fixture",messages,hash});
+  check(JSON.stringify(await unpackRaw(raw)) === JSON.stringify(messages), "압축 검사 결과 불일치", "storage");
+}
+async function runLocalProbes(probes = [["IndexedDB", "probe.idb", probeIDB], ["WebLocks", "probe.locks", probeLocks], ["GZIP", "probe.gzip", probeGzip]], onResult = () => {}) {
+  const results = [];
+  for (const [name, phase, fn] of probes) {
+    let item;
+    try { await diagStep(phase, () => probeDeadline(fn)); item = {name,ok:true}; }
+    catch (e) { item = {name,ok:false,...diagnostic(e,"diagnostics")}; delete item.detail; }
+    results.push(item); onResult([...results]);
+  }
+  return results;
 }
 
 
@@ -1359,6 +1488,7 @@ function callNetwork(req, signal, timeoutMs = 180000) {
         redirect: "error",
         timeout: timeoutMs,
         onload: r => {
+          try {
           if (r.finalUrl && new URL(r.finalUrl).origin !== new URL(req.url).origin) {
             finish(reject, new AppError("제공자 주소가 변경되었습니다.", "model"));
             return;
@@ -1375,13 +1505,15 @@ function callNetwork(req, signal, timeoutMs = 180000) {
             data,
             after: Math.max(0, after || 0)
           });
+          } catch (e) { finish(reject, tagError(e, "api.gm-response")); }
         },
         onerror: () => finish(reject, new AppError("AI 제공자에 연결하지 못했습니다.", "net")),
         ontimeout: () => finish(reject, new AppError("AI 요청 시간이 초과되었습니다.", "net")),
         onabort: () => finish(reject, new AppError("작업을 중지했습니다.", "cancel"))
       });
-    } catch {
-      finish(reject, new AppError("외부 요청 권한을 확인하세요.", "net"));
+    } catch (e) {
+      // Preserve the original native failure for classification, not its raw text.
+      finish(reject, tagError(e, "api.gm-request"));
     }
   });
 }
@@ -1501,14 +1633,18 @@ class JobAPI {
     this.compressed = 0;
   }
   async ask(stage, data, validate, extra = "") {
+    try { return await this.askInternal(stage, data, validate, extra); }
+    catch(e) { throw tagAPIError(e, modelFor(this.cfg, stage)?.provider, stage); }
+  }
+  async askInternal(stage, data, validate, extra = "") {
     const model = modelFor(this.cfg, stage),
-      key = this.readKey(model.provider);
+      key = diagSync("api.key", () => this.readKey(model.provider));
     check(nonempty(key), PROVIDERS[model.provider] + " API 키를 설정하세요.", "key");
-    const req = providerRequest(model, key, instruction(stage, this.cfg, extra), data);
+    const req = diagSync("api.prepare", () => providerRequest(model, key, instruction(stage, this.cfg, extra), data));
     let repairs = 0;
     for (let attempt = 0;; attempt++) {
       abortCheck(this.signal);
-      await this.guard();
+      await diagStep("api.guard", () => this.guard());
       abortCheck(this.signal);
       const {
         limits
@@ -1533,21 +1669,21 @@ class JobAPI {
         usage: null,
         status: "요청함"
       };
-      await this.record(entry);
-      await this.guard();
+      await diagStep("api.ledger", () => this.record(entry));
+      await diagStep("api.guard", () => this.guard());
       abortCheck(this.signal);
       try {
-        const res = await this.network(req, this.signal, timeoutSeconds(this.cfg) * 1000);
+        const res = await diagStep("api.network", () => this.network(req, this.signal, timeoutSeconds(this.cfg) * 1000));
         entry.status = "HTTP " + res.status;
         entry.usage = usageOf(model.provider, res.data);
-        await this.record(entry);
+        await diagStep("api.ledger", () => this.record(entry));
         if (res.status < 200 || res.status >= 300) {
           const error = providerDeclined(model.provider,res.data) ? refusalError() : statusError(res);
           error.http = res.status;
           throw error;
         }
         abortCheck(this.signal);
-        return validate(responseObject(model.provider, res.data, data));
+        return diagSync("api.response", () => validate(responseObject(model.provider, res.data, data)));
       } catch (e) {
         abortCheck(this.signal);
         if (!(e instanceof AppError)) throw e;
@@ -1919,13 +2055,13 @@ class RoomEngine {
     this.progress = {kind, started: Date.now(), stage: "준비 중", calls: 0};
     const ctl = new AbortController();
     this.active = ctl;
-    this.notify();
     try {
+      diagSync("work.setup", () => this.notify());
       return await roomLock(this.ctx.id, async () => {
-        this.guard();
+        diagSync("work.guard", () => this.guard());
         const id = uid(),
-          saved = await this.db.settings(this.ctx.account);
-        let r = await this.db.get("rooms", this.ctx.id);
+          saved = await diagStep("work.settings", () => this.db.settings(this.ctx.account));
+        let r = await diagStep("work.room", () => this.db.get("rooms", this.ctx.id));
         if (auto && (!r.auto || r.paused || r.hold)) return;
         const guard = async () => {
           abortCheck(ctl.signal);
@@ -1948,17 +2084,17 @@ class RoomEngine {
             account: r.account
           })))
         });
-        await this.db.edit(r.id, x => {
+        await diagStep("work.job", () => this.db.edit(r.id, x => {
           x.job = {
             id,
             kind,
             started: Date.now(),
             cancel: false
           };
-        });
-        this.notify();
+        }));
         try {
-          return await action({
+          this.notify();
+          return await diagStep("work.action", () => action({
             api,
             cfg: saved.data,
             signal: ctl.signal,
@@ -1970,16 +2106,17 @@ class RoomEngine {
             }),
             commitDraft: fn => this.db.guarded(r.id, saved.version, id, x => { this.guard(); fn(x); }, true),
             room: r
-          });
+          }));
         } catch (e) {
-          if (auto && !["stale", "race"].includes(e.code)) await this.db.edit(r.id, x => {
-            x.hold = displayError(e);
-          });
+          if (auto && !["stale", "race"].includes(errorProperty(e,"code"))) {
+            try { await this.db.edit(r.id, x => { x.hold = displayError(e); }); }
+            catch (holdError) { this.reportError?.(tagError(holdError,"poll.hold"), kind); }
+          }
           throw e;
         } finally {
           await this.db.edit(r.id, x => {
             if (x.job?.id === id) x.job = null;
-          }).catch(() => {});
+          }).catch(e => { this.reportError?.(tagError(e,"work.cleanup"),kind); });
           this.notify();
         }
       }).then(value => {
@@ -3238,7 +3375,7 @@ const SHELL_CSS = `
 *{box-sizing:border-box} [hidden]{display:none!important}
 .panel,.fab,.toast{position:fixed;z-index:2147483638}.panel{right:12px;bottom:82px;width:min(430px,calc(100vw - 24px));max-height:min(750px,calc(100dvh - 105px));display:flex;flex-direction:column;border:1px solid var(--line);border-radius:16px;background:var(--bg);box-shadow:0 10px 42px #0004;overflow:hidden;color:var(--ink)}
 header,.row,.spread{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.spread{justify-content:space-between}header{padding:12px 16px;border-bottom:1px solid var(--line);background:var(--paper)}header strong{font-size:18px}main{overflow:auto;overscroll-behavior:contain;padding:16px;min-height:0}main:focus{outline:none}
-button,select,input,textarea{font:inherit;color:var(--ink);border:1px solid var(--line);background:var(--paper);border-radius:7px;padding:6px 9px}button,select,summary,label:has(input[type=checkbox]){cursor:pointer}button:disabled{opacity:.5;cursor:default}button:hover{border-color:var(--green)}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--green);outline-offset:1px}.primary,.fab{background:var(--green);color:var(--on);font-weight:700}.fab{right:12px;bottom:124px;border-radius:24px;touch-action:none;box-shadow:0 2px 10px #0003}.panel{z-index:2147483639}
+button,select,input,textarea{font:inherit;color:var(--ink);border:1px solid var(--line);background:var(--paper);border-radius:7px;padding:6px 9px}button,select,summary,label:has(input[type=checkbox]){cursor:pointer}button{appearance:none;-moz-appearance:none;background-image:none;background-color:var(--paper)}button:disabled{opacity:1;cursor:default;background-color:var(--soft);color:var(--muted);border-color:var(--line)}button:hover{border-color:var(--green)}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--green);outline-offset:1px}button.primary,button.fab{appearance:none;-moz-appearance:none;background:var(--green);background-color:var(--green);color:var(--on);border-color:var(--green);font-weight:700}button.primary:disabled,button.fab:disabled{background:var(--soft);background-color:var(--soft);color:var(--muted);border-color:var(--line)}.fab{right:12px;bottom:124px;border-radius:24px;touch-action:none;box-shadow:0 2px 10px #0003}.panel{z-index:2147483639}
 details{margin:10px 0;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--paper)}summary{list-style:none;display:flex;align-items:center;gap:9px;background:var(--soft);padding:10px 12px;font-size:15px;font-weight:720}summary::-webkit-details-marker{display:none}summary:before{content:"▸";color:var(--green)}details[open]>summary:before{content:"▾"}details[open]>summary{border-bottom:1px solid var(--line)}.fold-body{padding:11px 12px 12px 15px}details details{border-left:3px solid var(--line)}details details summary{font-size:13px;font-weight:600}.toast{right:14px;top:16px;background:var(--ink);color:var(--bg);border-radius:8px;padding:10px;max-width:min(390px,94vw);z-index:2147483640;pointer-events:none}.toast:empty{display:none}
 label.field{display:grid;gap:4px;margin:9px 0}input:not([type=checkbox]),textarea,select{min-width:0;max-width:100%}textarea{width:100%;min-height:75px;resize:vertical;white-space:pre-wrap}p{margin:5px 0 9px}.muted,small{color:var(--muted)}.card{padding:9px 0;border-bottom:1px solid var(--line)}pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;max-height:230px;overflow:auto}.help{display:block;margin:8px 0 4px;font-size:12px;overflow-wrap:anywhere}.preset-choice{flex-wrap:nowrap;gap:6px}.preset-choice>label{flex:1;min-width:0;overflow-wrap:anywhere}.preset-order{flex:none;flex-wrap:nowrap;gap:4px}.preset-order button{min-width:29px;padding:4px 6px}.model-picker{flex-wrap:nowrap;margin:4px 0}.model-picker select{flex:1;min-width:0}.model-picker button{flex:none}.field-label{margin-top:9px}.count{font-variant-numeric:tabular-nums}.warn{color:#a34427}h3{font-size:15px;margin:14px 0 5px}button,input{min-height:32px}input[type=checkbox]{min-height:0;accent-color:var(--green)}@media(max-width:480px){.panel{right:6px;bottom:8px;width:calc(100vw - 12px);max-height:calc(100dvh - 18px)}main{padding:12px}button,select,summary{min-height:38px}}`;
 
@@ -3371,10 +3508,11 @@ function protectedKeyField(ui, parent, provider, keys) {
           ui.say("키를 삭제했습니다.");
         }
       } catch (error) {
-        ui.error(error);
+        ui.error(tagError(error, "ui.key-frame"), "key");
       }
     };
-    f.contentWindow.postMessage(nonce, "*", [channel.port2]);
+    try { f.contentWindow.postMessage(nonce, "*", [channel.port2]); }
+    catch (e) { channel.port1.close(); alt.hidden = false; f.hidden = true; ui.error(tagError(e, "ui.key-frame"), "key"); }
   });
   const dark = ui.ui.host.dataset.theme === "dark" || ui.ui.host.dataset.theme !== "light" && matchMedia("(prefers-color-scheme:dark)").matches;
   const color = dark ? "#edf4ef" : "#1e2925",
@@ -3557,6 +3695,13 @@ class ManagerUI {
     this.renderedMode = null;
     this.dirtyCheck = null;
     this.ctx = engine.ctx;
+    this.diagnostics = new DiagnosticBuffer();
+    this.probes = [];
+    this.diagnosticButton = button("진단", () => {
+      if (this.dirtyCheck?.() && !confirm("저장하지 않은 변경사항을 취소할까요?")) return;
+      this.go("diagnostics").catch(e => this.error(e, "diagnostics"));
+    });
+    ui.actions.prepend(this.diagnosticButton);
     this.settingsButton = this.act("설정", () => this.mode === "main" ? this.go("settings") : this.back());
     ui.actions.prepend(this.settingsButton);
     ui.fab.addEventListener("click", () => this.handle(async () => {
@@ -3574,6 +3719,7 @@ class ManagerUI {
       this.dirtyCheck = null;
       this.renderedMode = null;
       this.stamp = "";
+      this.diagnosticButton.disabled = false;
       ui.content.replaceChildren();
     });
   }
@@ -3588,31 +3734,38 @@ class ManagerUI {
       this.ui.status.textContent = "";
     }, 5000);
   }
-  async error(e) {
+  async error(e, operation = this.mode) {
     if (!this.live()) return;
-    this.say(displayError(e));
-    if (!["cancel", "busy", "input"].includes(e.code)) {
-      await this.db.append("logs", {
-        id: uid(),
-        room: this.ctx.id,
-        account: this.ctx.account,
-        time: Date.now(),
-        ...diagnostic(e),
-        where: this.mode
-      }).catch(() => {});
+    const info = diagnostic(e, operation);
+    this.say(displayError(e) + (info.phases?.length ? " [" + info.phases.at(-1) + "]" : ""));
+    // Capture before attempting the very storage operation that might be broken.
+    const row = this.diagnostics.add({id: uid(), time: Date.now(), ...info});
+    this.diagnosticButton.textContent = "진단 · 오류";
+    this.diagnosticButton.title = "최근 오류: " + info.code + " · " + (info.phases?.at(-1) ?? "단계 미확인");
+    if (this.mode === "diagnostics") this.updateDiagnosticText?.();
+    if (!["cancel", "busy", "input"].includes(info.code)) {
+      try {
+        await diagStep("db.logs", () => probeDeadline(() => this.db.append("logs", {
+          ...row, room: this.ctx.id, account: this.ctx.account, where: this.mode
+        })));
+      } catch (logError) {
+        row.logFailed = true;
+        this.diagnostics.add({id: uid(), time: Date.now(), ...diagnostic(logError, operation), logFailed: true});
+      }
     }
+    if (this.mode === "diagnostics") this.updateDiagnosticText?.();
   }
-  act(label, fn, cls) {
+  act(label, fn, cls, operation) {
     const b = button(label, async () => {
       if (b.disabled) return;
       b.disabled = true;
       const nav = this.navigation;
       try {
-        this.engine.guard();
-        await fn();
-        if (this.live() && nav === this.navigation) await this.reload(true);
+        diagSync("ui.guard", () => this.engine.guard());
+        await diagStep("ui.action", fn);
+        if (this.live() && nav === this.navigation) await diagStep("ui.reload", () => this.reload(true));
       } catch (e) {
-        await this.error(e);
+        await this.error(e, operation ?? this.mode);
       } finally {
         b.disabled = false;
       }
@@ -3629,6 +3782,7 @@ class ManagerUI {
     if (!returning && mode !== this.mode) this.previous.push({mode: this.mode, data: this.forms});
     if (mode === "main") this.previous = [];
     this.navigation++;
+    this.updateDiagnosticText = null;
     this.mode = mode;
     this.forms = data;
     this.dirtyCheck = null;
@@ -3642,6 +3796,19 @@ class ManagerUI {
   async reload(force = false) {
     if (!this.live()) return;
     const nav = this.navigation;
+    if (this.mode === "diagnostics") {
+      if (this.ui.panel.hidden || !force) return;
+      this.ui.heading.textContent = "진단 기록";
+      this.settingsButton.textContent = "돌아가기";
+      this.diagnosticButton.textContent = "진단";
+      this.diagnosticButton.disabled = true;
+      const c = el("div");
+      renderDiagnostics(this, c);
+      this.ui.content.replaceChildren(c);
+      this.renderedMode = "diagnostics";
+      return;
+    }
+    this.diagnosticButton.disabled = false;
     const [r, settings] = await Promise.all([this.db.get("rooms", this.ctx.id), this.db.settings(this.ctx.account)]);
     if (nav !== this.navigation || !this.live() || !r) return;
     const cfg = settings.data,
@@ -3764,7 +3931,7 @@ class ManagerUI {
       if (!r.configured) return this.go("scope");
       await this.engine.summarize(true);
       this.say("확정된 구간을 확인했습니다.");
-    });
+    }, undefined, "summary");
     summaryButton.disabled=job.busy;
     const buttons=row(summaryButton);
     if (job.busy) buttons.append(this.act("작업 취소", () => this.engine.cancel()));else if (r.auto && managerWorld() !== "raw") buttons.append(this.act(r.paused || r.hold ? "재개" : "일시정지", () => this.change(x => {
@@ -3828,7 +3995,7 @@ class ManagerUI {
       }
       const result = await runFinal(this.engine, n => confirm("미처리 확정 " + n + "턴이 있습니다. 현재 기억으로 생성할까요? 취소하면 먼저 즉시 요약할 수 있습니다."));
       this.say(result?.incomplete ? incompleteMessage(result) : result?.text.length > NOTE_LIMIT ? "2000자 초과 · 미완성 초안을 표시합니다." : "유저노트를 준비했습니다.");
-    }, "primary");
+    }, "primary", "final");
     generateButton.disabled=job.busy;
     c.append(field("생성 방식",mode),generateButton);
     const progress=el("p",job.busy?job.detail:"","muted");
@@ -3944,9 +4111,9 @@ class ManagerUI {
   async handle(fn) {
     const nav = this.navigation;
     try {
-      this.engine.guard();
-      await fn();
-      if (nav === this.navigation) await this.reload(true);
+      diagSync("ui.guard", () => this.engine.guard());
+      await diagStep("ui.handle", fn);
+      if (nav === this.navigation) await diagStep("ui.reload", () => this.reload(true));
     } catch (e) {
       await this.error(e);
     }
@@ -4157,13 +4324,13 @@ function modelFields(ui, parent, model, auto = false) {
     const provider = p.value, nav = ui.navigation, gen = ++generation;
     loading = true; refresh.disabled = true; refresh.textContent = "조회 중…";
     try {
-      ui.engine.guard();
-      const key = vault(ui.ctx.account).get(provider);
+      diagSync("ui.guard", () => ui.engine.guard());
+      const key = diagSync("api.key", () => vault(ui.ctx.account).get(provider));
       check(nonempty(key), PROVIDERS[provider] + " API 키를 먼저 등록하세요.", "key");
       const fingerprint = await digest([provider, key]);
       ui.modelLists ??= new Map();
       const cached = ui.modelLists.get(provider);
-      const ids = !force && cached?.fingerprint === fingerprint ? cached.ids : await listModels(provider, key, {guard: () => ui.engine.guard()});
+      const ids = !force && cached?.fingerprint === fingerprint ? cached.ids : await diagStep("ui.model-list", () => listModels(provider, key, {guard: () => ui.engine.guard()}));
       if (!ui.live() || nav !== ui.navigation || gen !== generation || p.value !== provider || !m.isConnected) return;
       // Discard responses if the key changed while the request was running.
       if (vault(ui.ctx.account).get(provider) !== key) {help.textContent = "API 키가 변경되었습니다. 다시 조회하세요."; return;}
@@ -4172,7 +4339,10 @@ function modelFields(ui, parent, model, auto = false) {
       fill(ids, selected);
       help.textContent = ids.length ? "조회 " + ids.length + "개 · 실제 사용 가능 여부는 연결 테스트로 확인하세요." : "텍스트 모델을 찾지 못했습니다. 직접 입력할 수 있습니다.";
     } catch (e) {
-      if (gen === generation && nav === ui.navigation && m.isConnected) help.textContent = displayError(e) + " 직접 입력하거나 다시 조회하세요.";
+      if (gen === generation && nav === ui.navigation && m.isConnected) {
+        help.textContent = displayError(e) + " 직접 입력하거나 다시 조회하세요.";
+        if (errorProperty(e, "code") !== "key") await ui.error(tagError(e, "ui.model-list"), "model-list");
+      }
     } finally {
       if (gen === generation) {loading = false; refresh.disabled = false; refresh.textContent = "목록 조회";}
     }
@@ -4226,24 +4396,24 @@ function modelSettings(ui, c, cfg) {
   keySettings(ui, main);
   const read = modelFields(ui, main, cfg.model, true);
   const connection = ui.act("연결 테스트", async () => {
-    secureStorage();
-    const model = read();
-    await ui.engine.work("summary", async ({
+    diagSync("connection.security", secureStorage);
+    const model = diagSync("connection.model", read);
+    await diagStep("ui.connection", () => ui.engine.work("summary", async ({
       api
     }) => {
       api.cfg = {
         ...api.cfg,
         model
       };
-      await api.ask("test", {
+      await diagStep("connection.request", () => api.ask("test", {
         test: "연결 확인"
       }, v => {
         check(v.ok === true, "연결 테스트 응답 형식 오류", "format");
         return true;
-      });
-    });
+      }));
+    }));
     ui.say("연결 테스트에 성공했습니다.");
-  });
+  }, undefined, "connection");
   connection.disabled = !privateWorld();
   main.append(row(ui.act("모델 저장", () => ui.config(d => {
     d.model = read();
@@ -4500,29 +4670,8 @@ async function settingsPanel(ui, c, r, cfg) {
   await costSettings(ui, c, r, cfg);
   await backupSettings(ui, c, r, cfg);
   const f = sub(c, "진단 기록");
-  const mode = managerWorld();
-  if (mode) f.append(el("p", "Tampermonkey 실행 모드 " + mode + " · " + (privateWorld() ? "개인 키 사용 가능" : "로컬 기능 사용"), "muted"));
-  if (mode === "raw") f.append(el("p", SANDBOX_SETUP_NOTICE, "warn"));
-  const logs = await ui.db.by("logs", "account", r.account);
-  f.append(el("pre", diagnosticEnvironment(), "muted"));
-  const entries = logs.sort((a, b) => b.time - a.time).slice(0, 40).map(x => {
-    const stage = x.stage === "test" ? "연결 테스트" : STAGES[x.stage];
-    const title = [new Date(x.time).toLocaleString("ko-KR"), x.where, x.code, PROVIDERS[x.provider], stage, x.http && "HTTP " + x.http].filter(Boolean).join(" · ");
-    return x.detail ? title + "\n" + x.detail : title;
-  });
-  const report = diagnosticReport(logs);
-  f.append(el("pre", entries.join("\n\n") || "기록된 오류가 없습니다."), button("진단 정보 복사", async () => {
-    try { await navigator.clipboard.writeText(report); }
-    catch {
-      const temp = area(report);
-      f.append(temp); temp.select();
-      let copied = false;
-      try { copied = document.execCommand("copy"); } catch {}
-      if (copied) temp.remove();
-      else { temp.readOnly = true; ui.say("진단 정보가 표시되었습니다. 직접 복사하세요."); return; }
-    }
-    ui.say("개인정보를 제외한 진단 정보를 복사했습니다.");
-  }), ui.act("현재 방 이력 다시 확인", async () => {
+  renderDiagnostics(ui, f);
+  f.append(ui.act("현재 방 이력 다시 확인", async () => {
     const result = await roomLock(r.id, () => ui.engine.refresh({
       full: true
     }));
@@ -4532,6 +4681,56 @@ async function settingsPanel(ui, c, r, cfg) {
     });
     ui.say("현재 이력을 확인했습니다.");
   }));
+}
+
+// Both the Settings fold and the independent header diagnostic view use this.
+function renderDiagnostics(ui, parent) {
+  const mode = managerWorld();
+  if (mode) parent.append(el("p", "Tampermonkey 실행 모드 " + mode + " · " + (privateWorld() ? "개인 키 사용 가능" : "로컬 기능 사용"), "muted"));
+  if (mode === "raw") parent.append(el("p", SANDBOX_SETUP_NOTICE, "warn"));
+  parent.append(el("p", "OK는 기능 존재 여부입니다. 실제 동작은 아래 검사로 확인하세요. 검사에는 API 호출·채팅 전송이 없습니다.", "muted"));
+  const reportNode = el("pre", "", "muted");
+  const status = el("p", "저장된 진단 기록 조회 중…", "muted");
+  let saved = [], readFailed = false;
+  const report = () => diagnosticReport(ui.diagnostics.merge(saved), ui.probes);
+  const update = () => { reportNode.textContent = report(); };
+  ui.updateDiagnosticText = update;
+  update();
+  const probe = button("브라우저 기능 실제 검사", async () => {
+    if (ui.probeRunning) return;
+    ui.probeRunning = true; probe.disabled = true; probe.textContent = "검사 중…";
+    try {
+      ui.probes = [];
+      await runLocalProbes(undefined, results => { ui.probes = results; update(); ui.updateDiagnosticText?.(); });
+    } finally { ui.probeRunning = false; probe.disabled = false; probe.textContent = "브라우저 기능 실제 검사"; }
+  });
+  probe.disabled = !!ui.probeRunning;
+  const refresh = button("진단 기록 새로고침", load);
+  async function load() {
+    refresh.disabled = true;
+    try {
+      saved = (await diagStep("db.logs", () => probeDeadline(() => ui.db.by("logs", "account", ui.ctx.account)))).sort((a,b) => b.time-a.time).slice(0,40);
+      readFailed = false; status.textContent = "현재 탭의 최근 오류와 저장 기록을 함께 표시합니다.";
+    } catch(e) {
+      if (!readFailed) ui.diagnostics.add({id:uid(),...diagnostic(e,"diagnostics"),logFailed:true});
+      readFailed = true; status.textContent = "저장된 진단 기록을 읽지 못했습니다. 현재 탭의 오류는 계속 확인할 수 있습니다.";
+    } finally { refresh.disabled = false; update(); }
+  }
+  const copy = button("진단 정보 복사", async () => {
+    const text = report(); update();
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+      const temp = area(text); temp.readOnly = true; parent.append(temp); temp.focus(); temp.select();
+      let copied = false;
+      try { copied = document.execCommand("copy"); } catch {}
+      if (copied) temp.remove();
+      else { ui.say("선택된 진단 정보를 직접 복사하세요."); return; }
+    }
+    ui.say("개인정보를 제외한 진단 정보를 복사했습니다.");
+  });
+  parent.append(row(probe, refresh, copy), status, reportNode);
+  // No await in settings rendering: a broken logs store cannot hide this screen.
+  load();
 }
 
 
@@ -4666,18 +4865,20 @@ async function startManager() {
     const shellForRoute = ui;
     const current = () => epoch === generation && location.pathname === currentPath && loginToken() === currentToken;
     try {
-      managerStorage();
+      diagSync("start.permissions", managerStorage);
       dispose = dragButton(ui);
-      db ??= await openDB();
-      const ctx = await site.identify(route);
+      db ??= await diagStep("start.database", () => openDB());
+      const ctx = await diagStep("start.identify", () => site.identify(route));
       if (!current()) return;
-      await db.ensure(ctx);
+      await diagStep("start.ensure", () => db.ensure(ctx));
       if (!current()) return;
       active = new RoomEngine(db, site, ctx, current, () => {
         app?.reload().catch(e => app?.error(e));
       });
       app = new ManagerUI(db, active, ui, () => attach(true));
       const engine = active;
+      const manager = app;
+      engine.reportError = (e, kind) => { manager.error(e,kind).catch(() => {}); };
       await roomLock(ctx.id, async () => {
         const r = await db.get("rooms", ctx.id);
         if (r?.job) await db.edit(r.id, x => {
@@ -4686,12 +4887,12 @@ async function startManager() {
           x.hold = "중단된 작업이 있습니다. 저장된 구간을 확인하고 재개하세요.";
         });
       });
-      await app.reload(true);
+      await diagStep("start.render", () => app.reload(true));
       if (current()) tick();
     } catch (e) {
       if (!current()) return;
       shellForRoute.fab.textContent = "노트 · 확인 필요";
-      const report = diagnosticReport([diagnostic(e)]);
+      const report = diagnosticReport([diagnostic(e,"startup")]);
       const info = fold("진단 정보", false);
       const safeText = el("textarea");
       safeText.value = report;
@@ -4738,10 +4939,9 @@ async function startManager() {
           return;
         }
         if (!["busy", "cancel"].includes(e.code)) {
-          await db.edit(r.id, x => {
-            x.hold = displayError(e);
-          });
-          await page.error(e);
+          await page.error(tagError(e,"poll.refresh"), "poll");
+          try { await db.edit(r.id, x => { x.hold = displayError(e); }); }
+          catch (holdError) { await page.error(tagError(holdError,"poll.hold"), "poll"); }
         }
       }
       await page.reload();
