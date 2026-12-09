@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.16
+// @version       1.0.17
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -23,7 +23,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.16", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.17", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -104,7 +104,23 @@ function check(ok, msg, code) {
 const obj = x => x !== null && typeof x === "object" && !Array.isArray(x);
 const nonempty = x => typeof x === "string" && x.trim().length > 0;
 const uid = () => crypto.randomUUID();
-const clone = x => structuredClone(x);
+const clone = x => globalThis.structuredClone(x);
+// IDB and fetch can return page-realm/Xray-wrapped data in Firefox. Build
+// ordinary containers in OUR realm, never mutate or unwrap page objects.
+// The schema is plain data plus native Blob payloads. Preserve native types
+// (including Blob) via structured clone, never JSON-stringify a stored record.
+function localData(value, seen = new WeakMap()) {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value);
+  const array = Array.isArray(value);
+  if (!array && Object.prototype.toString.call(value) !== "[object Object]") return clone(value);
+  const result = array ? new Array(value.length) : {};
+  seen.set(value, result);
+  for (const key of Object.keys(value)) Object.defineProperty(result, key, {
+    value: localData(value[key], seen), enumerable: true, writable: true, configurable: true
+  });
+  return result;
+}
 async function digest(value) {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("");
@@ -128,12 +144,37 @@ function delay(ms, signal) {
     });
   });
 }
+// Never include native exception messages or stacks in exported diagnostics:
+// they may contain a URL, credentials, or private chat text.
+const NATIVE_ERRORS = Object.freeze({
+  QuotaExceededError: ["quota", "저장 공간이 부족합니다. 백업 후 원문 보관 범위를 확인하세요."],
+  SecurityError: ["permission", "브라우저의 사이트 저장소 또는 접근 권한을 확인하세요."],
+  NotAllowedError: ["permission", "브라우저가 접근을 허용하지 않았습니다. 사이트 권한을 확인하세요."],
+  InvalidStateError: ["storage-state", "저장소 또는 브라우저 기능의 상태가 올바르지 않습니다. 새로고침 후 다시 시도하세요."],
+  TransactionInactiveError: ["storage-transaction", "저장 트랜잭션이 먼저 종료되었습니다. 다시 시도하세요."],
+  AbortError: ["aborted", "브라우저에서 작업이 중단되었습니다. 다시 시도하세요."],
+  DataCloneError: ["storage-clone", "데이터 복제에 실패했습니다. 브라우저 버전과 진단 기록을 확인하세요."],
+  DataError: ["storage-data", "저장 데이터 형식 또는 키를 확인할 수 없습니다. 진단 기록을 확인하세요."],
+  NotFoundError: ["not-found", "필요한 브라우저 데이터 또는 기능을 찾지 못했습니다."],
+  ConstraintError: ["storage-constraint", "저장 데이터의 중복 또는 제약 조건 오류입니다."],
+  VersionError: ["storage-version", "저장소 버전이 맞지 않습니다. 스크립트 버전을 확인하세요."],
+  TypeError: ["type", "프로그램 처리 중 형식 오류가 발생했습니다. 진단 기록을 확인하세요."],
+  ReferenceError: ["reference", "필요한 코드 또는 브라우저 기능을 찾지 못했습니다. 진단 기록을 확인하세요."],
+  SyntaxError: ["syntax", "데이터 또는 코드의 형식 오류입니다. 진단 기록을 확인하세요."],
+  UnknownError: ["storage-unknown", "브라우저 내부 오류가 발생했습니다. 진단 기록을 확인하세요."]
+});
+function nativeErrorInfo(e) {
+  if (typeof e?.message === "string" && /XrayWrapper/i.test(e.message) && /cross-origin object|denied|permission/i.test(e.message)) {
+    return ["firefox-xray", "Firefox 실행 환경 간 객체 접근이 차단되었습니다(XrayWrapper). 최신 스크립트인지 확인하고 진단 정보를 제보하세요."];
+  }
+  return Object.hasOwn(NATIVE_ERRORS, e?.name) ? NATIVE_ERRORS[e.name] : ["internal", "예상하지 못한 프로그램 오류가 발생했습니다. 진단 기록을 확인하세요."];
+}
 function displayError(e) {
-  return e instanceof AppError ? e.message : e?.name === "QuotaExceededError" ? "저장 공간이 부족합니다. 백업 후 원문 보관 범위를 확인하세요." : "작업을 마치지 못했습니다. 저장 공간과 브라우저 권한을 확인하세요.";
+  return e instanceof AppError ? e.message : nativeErrorInfo(e)[1];
 }
 function diagnostic(e) {
   const info = {
-    code: e instanceof AppError ? e.code : "storage"
+    code: e instanceof AppError ? e.code : nativeErrorInfo(e)[0]
   };
   // Only this label can contain model-authored prose. Keep it out of local diagnostics.
   info.detail = info.code === "semantic" ? "정밀 의미 검증에서 항목 간 불일치를 발견했습니다." : displayError(e);
@@ -141,6 +182,23 @@ function diagnostic(e) {
   if (e?.stage === "test" || Object.hasOwn(STAGES, e?.stage)) info.stage = e.stage;
   if (Number.isInteger(e?.http) && e.http >= 100 && e.http <= 599) info.http = e.http;
   return info;
+}
+// Fixed labels only; no room/account IDs, URLs, chat content, or key material.
+function diagnosticEnvironment() {
+  const nav = globalThis.navigator;
+  const ua = nav?.userAgent ?? "";
+  const match = /(?:Firefox|Edg)\/[0-9.]{1,24}/.exec(ua) ?? /(?:Chrome|Chromium|Version)\/[0-9.]{1,24}/.exec(ua);
+  const world = managerWorld();
+  const gmVersion = typeof GM_info === "undefined" ? "" : GM_info.version;
+  const features = {IndexedDB: typeof indexedDB !== "undefined", WebLocks: !!nav?.locks, CompressionStream: typeof CompressionStream === "function", DecompressionStream: typeof DecompressionStream === "function", structuredClone: typeof globalThis.structuredClone === "function", Clipboard: !!nav?.clipboard, AbortSignalAny: typeof globalThis.AbortSignal?.any === "function"};
+  return ["UserNote Manager " + RELEASE.version, "Browser: " + (match?.[0] ?? "unknown"), "Tampermonkey: " + (typeof gmVersion === "string" && /^\d+(?:\.\d+){0,5}$/.test(gmVersion) ? gmVersion : "unknown"), "Sandbox: " + (["raw", "dom", "js"].includes(world) ? world : "unknown"), ...Object.entries(features).map(([k,v]) => k + ": " + (v ? "OK" : "unavailable"))].join("\n");
+}
+const DIAGNOSTIC_CODES = new Set(["input", "storage", "stale", "race", "cancel", "busy", "raw", "backup", "branch", "key", "model", "net", "identity", "schema", "format", "refusal", "limit", "semantic", "isolation", "firefox-xray", "internal", ...Object.values(NATIVE_ERRORS).map(x => x[0])]);
+function diagnosticReport(logs = []) {
+  return diagnosticEnvironment() + "\n\n최근 오류(코드만):\n" + (logs.slice(0, 40).map(x => {
+    const code = DIAGNOSTIC_CODES.has(x.code) ? x.code : "other";
+    return [code, Object.hasOwn(STAGES, x.stage) || x.stage === "test" ? x.stage : "", Object.hasOwn(PROVIDERS, x.provider) ? x.provider : "", Number.isInteger(x.http) && x.http >= 100 && x.http <= 599 ? "HTTP " + x.http : ""].filter(Boolean).join(" · ");
+  }).join("\n") || "없음");
 }
 function el(tag, txt, cls) {
   const n = document.createElement(tag);
@@ -310,7 +368,7 @@ class CrackSite {
       throw e;
     }
     try {
-      return (await res.json()).data;
+      return localData((await res.json()).data);
     } catch {
       throw new AppError("크랙 응답을 읽지 못했습니다.", "schema");
     }
@@ -647,7 +705,10 @@ const DB_NAME = "crackai-usernote-manager";
 const STORES = ["settings", "rooms", "raw", "ledger", "logs"];
 function request(req) {
   return new Promise((ok, no) => {
-    req.onsuccess = () => ok(req.result);
+    req.onsuccess = () => {
+      try { ok(localData(req.result)); }
+      catch (e) { no(e); }
+    };
     req.onerror = () => no(req.error);
   });
 }
@@ -674,7 +735,7 @@ function openDB(name = DB_NAME) {
         c.onsuccess = () => {
           const x = c.result;
           if (!x) return;
-          const v = x.value;
+          const v = localData(x.value);
           x.update({
             ...freshRoom(v.id, v.account, v.roomId, v.title),
             ...v
@@ -4443,12 +4504,25 @@ async function settingsPanel(ui, c, r, cfg) {
   if (mode) f.append(el("p", "Tampermonkey 실행 모드 " + mode + " · " + (privateWorld() ? "개인 키 사용 가능" : "로컬 기능 사용"), "muted"));
   if (mode === "raw") f.append(el("p", SANDBOX_SETUP_NOTICE, "warn"));
   const logs = await ui.db.by("logs", "account", r.account);
+  f.append(el("pre", diagnosticEnvironment(), "muted"));
   const entries = logs.sort((a, b) => b.time - a.time).slice(0, 40).map(x => {
     const stage = x.stage === "test" ? "연결 테스트" : STAGES[x.stage];
     const title = [new Date(x.time).toLocaleString("ko-KR"), x.where, x.code, PROVIDERS[x.provider], stage, x.http && "HTTP " + x.http].filter(Boolean).join(" · ");
     return x.detail ? title + "\n" + x.detail : title;
   });
-  f.append(el("pre", entries.join("\n\n") || "기록된 오류가 없습니다."), ui.act("현재 방 이력 다시 확인", async () => {
+  const report = diagnosticReport(logs);
+  f.append(el("pre", entries.join("\n\n") || "기록된 오류가 없습니다."), button("진단 정보 복사", async () => {
+    try { await navigator.clipboard.writeText(report); }
+    catch {
+      const temp = area(report);
+      f.append(temp); temp.select();
+      let copied = false;
+      try { copied = document.execCommand("copy"); } catch {}
+      if (copied) temp.remove();
+      else { temp.readOnly = true; ui.say("진단 정보가 표시되었습니다. 직접 복사하세요."); return; }
+    }
+    ui.say("개인정보를 제외한 진단 정보를 복사했습니다.");
+  }), ui.act("현재 방 이력 다시 확인", async () => {
     const result = await roomLock(r.id, () => ui.engine.refresh({
       full: true
     }));
@@ -4617,7 +4691,16 @@ async function startManager() {
     } catch (e) {
       if (!current()) return;
       shellForRoute.fab.textContent = "노트 · 확인 필요";
-      shellForRoute.content.replaceChildren(el("p", displayError(e)), button("다시 연결", () => attach(true)));
+      const report = diagnosticReport([diagnostic(e)]);
+      const info = fold("진단 정보", false);
+      const safeText = el("textarea");
+      safeText.value = report;
+      safeText.readOnly = true;
+      info.body.append(safeText, button("진단 정보 복사", async () => {
+        try { await navigator.clipboard.writeText(report); shellForRoute.status.textContent = "진단 정보를 복사했습니다."; }
+        catch { safeText.focus(); safeText.select(); shellForRoute.status.textContent = "선택된 진단 정보를 직접 복사하세요."; }
+      }));
+      shellForRoute.content.replaceChildren(el("p", displayError(e)), info.box, button("다시 연결", () => attach(true)));
       shellForRoute.status.textContent = displayError(e);
       setTimeout(() => {
         shellForRoute.status.textContent = "";
