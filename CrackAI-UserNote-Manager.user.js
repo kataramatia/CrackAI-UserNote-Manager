@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.20
+// @version       1.0.21
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -23,7 +23,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.20", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.21", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -253,6 +253,10 @@ function diagnostic(e, operation) {
   if (DIAG_OPERATIONS.has(operation)) info.operation = operation;
   try { info.phases = (errorTraces.get(e) ?? []).filter(x => DIAG_PHASES.has(x)); } catch {}
   try{info.frames = safeForeignFrames.get(e) ?? safeFrames(e);}catch{info.frames=[];}
+  if (info.code === "branch") {
+    const branch = safeBranchDetails(errorProperty(e, "branch"));
+    if (branch) info.branch = branch;
+  }
   return info;
 }
 // Fixed labels only; no room/account IDs, URLs, chat content, or key material.
@@ -266,12 +270,27 @@ function diagnosticEnvironment() {
   return ["UserNote Manager " + RELEASE.version, "Browser: " + (match?.[0] ?? "unknown"), "Tampermonkey: " + (typeof gmVersion === "string" && /^\d+(?:\.\d+){0,5}$/.test(gmVersion) ? gmVersion : "unknown"), "Sandbox: " + (["raw", "dom", "js"].includes(world) ? world : "unknown"), ...Object.entries(features).map(([k,v]) => k + ": " + (v ? "OK" : "unavailable"))].join("\n");
 }
 const DIAGNOSTIC_CODES = new Set(["input", "storage", "stale", "race", "cancel", "busy", "raw", "backup", "branch", "key", "model", "net", "identity", "schema", "format", "refusal", "limit", "semantic", "isolation", "firefox-xray", "realm-access", "lock-lost", "probe-timeout", "ui-contrast", "consent", "internal", ...Object.values(NATIVE_ERRORS).map(x => x[0])]);
+const BRANCH_REASONS = new Set(["link-conflict", "selection-conflict", "ambiguous-link", "no-selection", "continuation", "foreign-parent"]);
+function safeBranchDetails(x) {
+  if (!obj(x) || !BRANCH_REASONS.has(x.reason)) return null;
+  const keys = ["ordinal","total","live","selected","reroll","continued","matches"];
+  if (!keys.every(k=>Number.isSafeInteger(x[k]) && x[k]>=0 && x[k]<=10000000)) return null;
+  const flags = ["ready","disabled","selected","reroll","continued","matched"];
+  return {reason:x.reason, ...Object.fromEntries(keys.map(k=>[k,x[k]])), messageLink:x.messageLink===true, turnLink:x.turnLink===true,
+    candidates:Array.isArray(x.candidates) ? x.candidates.slice(0,20).filter(obj).map(m=>Object.fromEntries(flags.map(k=>[k,m[k]===true]))) : []};
+}
+function safeBranchLine(x) {
+  const b = safeBranchDetails(x);
+  if (!b) return "";
+  const bits = m=>[m.ready,m.disabled,m.selected,m.reroll,m.continued,m.matched].map(v=>v?1:0).join("");
+  return `Branch: ${b.reason} · input ${b.ordinal} · candidates ${b.live}/${b.total} · selected ${b.selected} · reroll ${b.reroll} · continued ${b.continued} · next message/turn link ${+b.messageLink}/${+b.turnLink} · matches ${b.matches}\nCandidates (ready/disabled/selected/reroll/continued/matched): ${b.candidates.map((m,i)=>`${i+1}:${bits(m)}`).join(" ")}${b.total>20?" …":""}`;
+}
 function safeDiagnosticLine(x) {
   const code = DIAGNOSTIC_CODES.has(x.code) ? x.code : "other";
   const base = [code, typeof x.stage === "string" && (Object.hasOwn(STAGES, x.stage) || x.stage === "test") ? x.stage : "", typeof x.provider === "string" && Object.hasOwn(PROVIDERS, x.provider) ? x.provider : "", Number.isInteger(x.http) && x.http >= 100 && x.http <= 599 ? "HTTP " + x.http : ""].filter(Boolean).join(" · ");
   const phases = Array.isArray(x.phases) ? x.phases.filter(v => DIAG_PHASES.has(v)).slice(0,12) : [];
   const frames = Array.isArray(x.frames) ? x.frames.filter(v => typeof v === "string" && /^(?:[a-zA-Z]+) \d{1,7}:\d{1,5}$/.test(v) && (v.startsWith("script ") || SAFE_STACK_FUNCTIONS.has(v.split(" ")[0]))).slice(0,5) : [];
-  return [base, SAFE_ERROR_NAMES.has(x.errorName) ? "Exception: " + x.errorName : "", DIAG_OPERATIONS.has(x.operation) ? "Operation: " + x.operation : "", phases.length ? "Path: " + phases.join(" > ") : "", frames.length ? "Frames: " + frames.join(" / ") : "", x.logFailed === true ? "Log persistence: FAILED (memory only)" : ""].filter(Boolean).join("\n");
+  return [base, SAFE_ERROR_NAMES.has(x.errorName) ? "Exception: " + x.errorName : "", DIAG_OPERATIONS.has(x.operation) ? "Operation: " + x.operation : "", phases.length ? "Path: " + phases.join(" > ") : "", frames.length ? "Frames: " + frames.join(" / ") : "", code === "branch" ? safeBranchLine(x.branch) : "", x.logFailed === true ? "Log persistence: FAILED (memory only)" : ""].filter(Boolean).join("\n");
 }
 function diagnosticReport(logs = [], probes = []) {
   return diagnosticEnvironment() + "\n호환 경로: " + (firefoxRealm() ? "Firefox 격리 전용" : "기본") + "\n작업 잠금: " + (firefoxBrowser() ? "IndexedDB 임대 잠금" : "Web Locks") + "\n\n실제 기능 검사 (수동):\n" + (probes.filter(x => ["IndexedDB", "WebLocks", "IndexedDB 잠금", "GZIP", "SHA-256", "Blob 저장", "버튼 색상"].includes(x.name)).map(x => x.name + ": " + (x.ok === true ? "PASS" : "FAIL\n" + safeDiagnosticLine(x))).join("\n") || "미실행") + "\n\n최근 오류(안전한 코드·단계·위치만):\n" + (logs.slice(0, 40).map(safeDiagnosticLine).join("\n\n") || "없음");
@@ -494,6 +513,7 @@ function rawMessage(m, room, owners) {
   if (m.role === "user" && m.userId != null) check(owners.includes(m.userId), "메시지 계정이 현재 계정과 다릅니다.", "identity");
   check(typeof m.content === "string" || m.content == null, "지원하지 않는 콘텐츠 구조입니다.", "schema");
   check(m.turnId == null || ["string", "number"].includes(typeof m.turnId), "알 수 없는 턴 ID입니다.", "schema");
+  check(m.parentTurnId == null || typeof m.parentTurnId === "string" || typeof m.parentTurnId === "number" && Number.isFinite(m.parentTurnId), "알 수 없는 상위 턴 ID입니다.", "schema");
   for (const k of ["reroll", "isSelected", "isActive", "isContinued", "isPrologue", "isDeleted"]) {
     check(m[k] == null || typeof m[k] === "boolean", "알 수 없는 리롤 또는 상태 구조입니다.", "schema");
   }
@@ -527,6 +547,7 @@ function rawMessage(m, room, owners) {
     continued: m.isContinued === true,
     prologue: m.isPrologue === true,
     parent: m.parentMessageId ?? m.replyToMessageId ?? null,
+    parentTurn: m.parentTurnId == null || m.parentTurnId === "" ? null : String(m.parentTurnId),
     links
   };
 }
@@ -749,28 +770,87 @@ class CrackSite {
 
 
 // 20-history.js
+// Message IDs and turn IDs are separate namespaces. Older API shapes may
+// put a turn ID in a legacy message-parent field; prefer an exact message ID.
+function parentMatches(m, rows) {
+  const sets = [];
+  if (m.parent != null && m.parent !== "") {
+    const exact = rows.filter(x => x.id === m.parent);
+    sets.push(exact.length ? exact : rows.filter(x => x.turn && x.turn === String(m.parent)));
+  }
+  if (m.parentTurn) sets.push(rows.filter(x => x.turn && x.turn === m.parentTurn));
+  return sets;
+}
+function intersectParents(sets) {
+  return sets.length ? sets[0].filter(x => sets.every(set => set.includes(x))) : [];
+}
+function branchFailure(reason, message) {
+  const e = new AppError(message, "branch");
+  e.branchReason = reason;
+  throw e;
+}
 function selectedReply(candidates, next) {
   const live = candidates.filter(m => !m.disabled);
   if (!live.length) return [];
-  const linked = next.parent ? live.find(m => m.id === next.parent) : null;
+  const sets = parentMatches(next, candidates), linked = intersectParents(sets).filter(m => !m.disabled);
   const selected = live.filter(m => m.selected);
-  if (live.length === 1) {
-    check(!next.parent || linked || next.parent === live[0].turn, "다음 입력과 응답의 연결이 불명확합니다.", "branch");
-    return live;
+  const linear = live.length > 1 && live.slice(1).every(m => m.continued && !m.reroll) && !live.slice(1).some(m => m.selected);
+  if (sets.length && !linked.length) branchFailure("link-conflict", live.length === 1 ? "다음 입력과 응답의 연결이 불명확합니다." : "리롤 후보의 연결 정보가 일치하지 않습니다.");
+  if (linear && (!sets.length || linked.includes(live.at(-1)))) return live;
+  let winner;
+  if (linked.length === 1) {
+    winner = linked[0];
+    if (selected.length && !selected.includes(winner)) branchFailure("selection-conflict", "채택된 응답의 표시가 서로 다릅니다.");
+  } else if (selected.length === 1 && (!sets.length || linked.includes(selected[0]))) {
+    winner = selected[0];
+  } else if (!sets.length && live.length === 1) {
+    winner = live[0];
+  } else {
+    branchFailure(linked.length > 1 ? "ambiguous-link" : "no-selection", "리롤 후보 중 채택된 응답을 확인할 수 없습니다. 크랙에서 채택 상태를 확인하고 다시 동기화하세요.");
   }
-  if (live.slice(1).every(m => m.continued && !m.reroll) && !live.slice(1).some(m => m.selected) && (!linked || linked === live.at(-1))) return live;
-  if (linked) {
-    check(!selected.length || selected.includes(linked), "채택된 응답의 표시가 서로 다릅니다.", "branch");
-    return [linked];
+  // If the adopted response is a continuation, retain its proven prefix, not
+  // discarded branches. A missing/ambiguous predecessor cannot be guessed.
+  const chain = [winner];
+  while (chain[0].continued && !chain[0].reroll) {
+    const at = candidates.indexOf(chain[0]);
+    const prior = candidates.slice(0, at);
+    const links = parentMatches(chain[0], prior);
+    const prev = intersectParents(links).filter(m => !m.disabled);
+    if (prev.length === 1) chain.unshift(prev[0]);
+    else if (!links.length && linear && at > 0) chain.unshift(live[live.indexOf(chain[0]) - 1]);
+    else branchFailure("continuation", "이어쓰기 응답의 연결이 불명확합니다.");
   }
-  if (selected.length === 1) return selected;
-  throw new AppError("리롤 후보 중 채택된 응답을 확인할 수 없습니다. 크랙에서 채택 상태를 확인하고 다시 동기화하세요.", "branch");
+  return chain;
+}
+// Fixed metadata only; never retain IDs, raw enum strings or message content.
+function branchDetails(reason, ordinal, candidates, next) {
+  const sets = parentMatches(next, candidates);
+  return {reason, ordinal, total:candidates.length, live:candidates.filter(m=>!m.disabled).length,
+    selected:candidates.filter(m=>!m.disabled && m.selected).length,
+    reroll:candidates.filter(m=>m.reroll).length, continued:candidates.filter(m=>m.continued).length,
+    messageLink:next.parent != null && next.parent !== "", turnLink:!!next.parentTurn,
+    matches:intersectParents(sets).filter(m=>!m.disabled).length,
+    candidates:candidates.slice(0,20).map(m=>({ready:!!m.ready,disabled:!!m.disabled,selected:!!m.selected,reroll:!!m.reroll,continued:!!m.continued,matched:sets.length>0 && sets.every(set=>set.includes(m))}))};
 }
 async function canonical(rows) {
   const turns = [],
     users = [],
     intro = [];
-  const knownIds = new Set(rows.map(m => m.id));
+  const byId = new Map(), byTurn = new Map();
+  for (const m of rows) {
+    if (!byId.has(m.id)) byId.set(m.id, []);
+    byId.get(m.id).push(m);
+    if (m.turn) {
+      if (!byTurn.has(m.turn)) byTurn.set(m.turn, []);
+      byTurn.get(m.turn).push(m);
+    }
+  }
+  function knownParents(m) {
+    const sets = [];
+    if (m.parent != null && m.parent !== "") sets.push(byId.get(m.parent) ?? byTurn.get(String(m.parent)) ?? []);
+    if (m.parentTurn) sets.push(byTurn.get(m.parentTurn) ?? []);
+    return sets.filter(set=>set.length);
+  }
   let user = null,
     replies = [],
     context = [];
@@ -781,18 +861,28 @@ async function canonical(rows) {
       chosen = selectedReply(replies, next);
     } catch (e) {
       if (e.code !== "branch") throw e;
-      throw new AppError(`${e.message} (수집 구간 입력 ${users.length}번째, 응답 후보 ${replies.filter(m => !m.disabled).length}개)`, "branch");
+      const error = new AppError(`${e.message} (수집 구간 입력 ${users.length}번째, 응답 후보 ${replies.filter(m => !m.disabled).length}개)`, "branch");
+      error.branch = branchDetails(e.branchReason, users.length, replies, next);
+      throw error;
     }
     if (!chosen.length) return;
     // Crack can assign a different turnId to every message. Group by ordered
     // user boundaries and explicit adoption evidence, not equality of turnId.
     // Keep turnId in the raw/hash for change detection. If a known explicit
     // parent contradicts this group, do not silently attach a foreign reply.
-    const allowedParents = new Set([user.id]);
+    const allowedParents = new Set([user]);
     for (const m of chosen) {
-      check(!m.parent || !knownIds.has(m.parent) || allowedParents.has(m.parent),
-        `응답의 명시적 연결이 현재 유저 입력과 충돌합니다. (수집 구간 입력 ${users.length}번째)`, "branch");
-      allowedParents.add(m.id);
+      // A reroll may reference an earlier, replaced candidate in the same
+      // user group. This proves lineage only; never include that candidate.
+      const allowed = new Set(allowedParents);
+      if (m.reroll) for (const prior of replies.slice(0, replies.indexOf(m))) allowed.add(prior);
+      const sets = knownParents(m);
+      if (sets.length && !intersectParents(sets).some(x=>allowed.has(x))) {
+        const error = new AppError(`응답의 명시적 연결이 현재 유저 입력과 충돌합니다. (수집 구간 입력 ${users.length}번째)`, "branch");
+        error.branch = branchDetails("foreign-parent", users.length, replies, next);
+        throw error;
+      }
+      allowedParents.add(m);
     }
     check(user.ready && chosen.every(m => m.ready && nonempty(m.text) || m.ready && m.links.length), "이전 응답이 아직 완료되지 않았습니다.", "race");
     const messages = [...context, user, ...chosen].map(m => ({
