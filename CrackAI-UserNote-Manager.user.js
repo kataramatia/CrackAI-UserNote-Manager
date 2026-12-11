@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          CrackAI UserNote Manager
 // @namespace     urn:crackai:usernote-manager
-// @version       1.0.22
+// @version       1.0.23
 // @author        CrackAI UserNote Manager 제작팀
 // @description   크랙 RP 프리셋, 채택 턴 기억 및 2000자 유저노트
 // @match         https://crack.wrtn.ai/*
@@ -23,7 +23,7 @@
 
 (() => {
 "use strict";
-const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.22", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
+const RELEASE = {"name": "CrackAI UserNote Manager", "version": "1.0.23", "author": "CrackAI UserNote Manager 제작팀", "namespace": "urn:crackai:usernote-manager", "updateURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js", "downloadURL": "https://raw.githubusercontent.com/kataramatia/CrackAI-UserNote-Manager/main/CrackAI-UserNote-Manager.user.js"};
 
 // 00-core.js
 const SCHEMA = 2;
@@ -249,6 +249,15 @@ function memoryFormatLine(x) {
   const v = safeMemoryFormat(x);
   return v ? `${v.row ? "항목 "+v.row+" · " : ""}${v.field} · ${v.reason}` : "응답 계약 불일치";
 }
+const LINEAGE_REASONS = new Set(["unverified-scope", "invalid-origin", "foreign-owner", "missing-origin", "origin-order", "missing-link", "broken-link", "foreign-link"]);
+function safeLineage(x) {
+  if (!obj(x) || !LINEAGE_REASONS.has(x.reason) || ![x.ordinal,x.origins].every(v=>Number.isSafeInteger(v) && v>=0 && v<=10000000)) return null;
+  return {reason:x.reason, ordinal:x.ordinal, origins:x.origins};
+}
+function safeLineageLine(x) {
+  const v = safeLineage(x);
+  return v ? `Lineage: ${v.reason} · message ${v.ordinal || "?"} · origins ${v.origins}` : "";
+}
 function diagnostic(e, operation) {
   const code = appError(e) ? errorProperty(e, "code") : nativeErrorInfo(e)[0];
   const info = {code: DIAGNOSTIC_CODES.has(code) ? code : "other"};
@@ -266,6 +275,10 @@ function diagnostic(e, operation) {
   if (info.code === "format") {
     const format = safeMemoryFormat(errorProperty(e,"memoryFormat"));
     if (format) info.memoryFormat = format;
+  }
+  if (info.code === "schema") {
+    const lineage = safeLineage(errorProperty(e, "lineage"));
+    if (lineage) info.lineage = lineage;
   }
   if (info.code === "branch") {
     const branch = safeBranchDetails(errorProperty(e, "branch"));
@@ -304,7 +317,7 @@ function safeDiagnosticLine(x) {
   const base = [code, typeof x.stage === "string" && (Object.hasOwn(STAGES, x.stage) || x.stage === "test") ? x.stage : "", typeof x.provider === "string" && Object.hasOwn(PROVIDERS, x.provider) ? x.provider : "", Number.isInteger(x.http) && x.http >= 100 && x.http <= 599 ? "HTTP " + x.http : ""].filter(Boolean).join(" · ");
   const phases = Array.isArray(x.phases) ? x.phases.filter(v => DIAG_PHASES.has(v)).slice(0,12) : [];
   const frames = Array.isArray(x.frames) ? x.frames.filter(v => typeof v === "string" && /^(?:[a-zA-Z]+) \d{1,7}:\d{1,5}$/.test(v) && (v.startsWith("script ") || SAFE_STACK_FUNCTIONS.has(v.split(" ")[0]))).slice(0,5) : [];
-  return [base, SAFE_ERROR_NAMES.has(x.errorName) ? "Exception: " + x.errorName : "", DIAG_OPERATIONS.has(x.operation) ? "Operation: " + x.operation : "", phases.length ? "Path: " + phases.join(" > ") : "", frames.length ? "Frames: " + frames.join(" / ") : "", code === "branch" ? safeBranchLine(x.branch) : "", code === "format" && safeMemoryFormat(x.memoryFormat) ? "Format: " + memoryFormatLine(x.memoryFormat) : "", x.logFailed === true ? "Log persistence: FAILED (memory only)" : ""].filter(Boolean).join("\n");
+  return [base, SAFE_ERROR_NAMES.has(x.errorName) ? "Exception: " + x.errorName : "", DIAG_OPERATIONS.has(x.operation) ? "Operation: " + x.operation : "", phases.length ? "Path: " + phases.join(" > ") : "", frames.length ? "Frames: " + frames.join(" / ") : "", code === "branch" ? safeBranchLine(x.branch) : "", code === "schema" ? safeLineageLine(x.lineage) : "", code === "format" && safeMemoryFormat(x.memoryFormat) ? "Format: " + memoryFormatLine(x.memoryFormat) : "", x.logFailed === true ? "Log persistence: FAILED (memory only)" : ""].filter(Boolean).join("\n");
 }
 function diagnosticReport(logs = [], probes = []) {
   return diagnosticEnvironment() + "\n호환 경로: " + (firefoxRealm() ? "Firefox 격리 전용" : "기본") + "\n작업 잠금: " + (firefoxBrowser() ? "IndexedDB 임대 잠금" : "Web Locks") + "\n\n실제 기능 검사 (수동):\n" + (probes.filter(x => ["IndexedDB", "WebLocks", "IndexedDB 잠금", "GZIP", "SHA-256", "Blob 저장", "버튼 색상"].includes(x.name)).map(x => x.name + ": " + (x.ok === true ? "PASS" : "FAIL\n" + safeDiagnosticLine(x))).join("\n") || "미실행") + "\n\n최근 오류(안전한 코드·단계·위치만):\n" + (logs.slice(0, 40).map(safeDiagnosticLine).join("\n\n") || "없음");
@@ -521,9 +534,16 @@ function loginToken() {
     return "";
   }
 }
-function rawMessage(m, room, owners) {
+function rawMessage(m, room, owners, allowInherited = false) {
   check(obj(m) && nonempty(m._id) && ["user", "assistant", "system"].includes(m.role), "알 수 없는 메시지 형식입니다.", "schema");
-  check(m.chatId == null || m.chatId === room, "다른 방의 메시지가 감지되었습니다.", "schema");
+  const inherited = m.chatId != null && m.chatId !== room;
+  if (inherited) {
+    if (!allowInherited) lineageFailure("unverified-scope", 0, 1);
+    if (!nonempty(m.chatId)) lineageFailure("invalid-origin", 0, 1);
+    // The API returns the original owner and IDs for inherited messages.
+    // Do not accept a different owner's record, or a record without ownership evidence.
+    if (m.role !== "system" && !owners.includes(m.userId)) lineageFailure("foreign-owner", 0, 1);
+  }
   if (m.role === "user" && m.userId != null) check(owners.includes(m.userId), "메시지 계정이 현재 계정과 다릅니다.", "identity");
   check(typeof m.content === "string" || m.content == null, "지원하지 않는 콘텐츠 구조입니다.", "schema");
   check(m.turnId == null || ["string", "number"].includes(typeof m.turnId), "알 수 없는 턴 ID입니다.", "schema");
@@ -550,6 +570,7 @@ function rawMessage(m, room, owners) {
   }
   return {
     id: m._id,
+    ...(m.chatId != null ? {originRoom: m.chatId} : {}),
     turn: String(m.turnId ?? ""),
     role: m.role,
     text: m.content ?? "",
@@ -564,6 +585,56 @@ function rawMessage(m, room, owners) {
     parentTurn: m.parentTurnId == null || m.parentTurnId === "" ? null : String(m.parentTurnId),
     links
   };
+}
+// Only the authenticated, current-room GET can supply inherited records. No
+// additional requests to any origin room, and no adoption based on a foreign ID alone.
+function lineageFailure(reason, ordinal, origins) {
+  const e = new AppError("채팅방 분기 이력의 연결 또는 소유자를 확인할 수 없습니다. 다시 동기화하고 진단 정보를 확인하세요.", "schema");
+  e.lineage = {reason, ordinal, origins};
+  throw e;
+}
+function validateRoomHistory(rows, room) {
+  const data = rows.filter(m => m.role !== "system");
+  if (!data.some(m => m.originRoom != null && m.originRoom !== room)) return;
+  const seenRooms = new Set(), byId = new Map(), byTurn = new Map();
+  let current = null, previous = null, prologueOnly = true;
+  function fail(reason, i) { lineageFailure(reason, i + 1, seenRooms.size); }
+  for (let i = 0; i < data.length; i++) {
+    const m = data[i], origin = m.originRoom;
+    if (!nonempty(origin)) fail("missing-origin", i);
+    const boundary = origin !== current;
+    if (boundary) {
+      if (seenRooms.has(origin) || current === room) fail("origin-order", i);
+      previous = current;
+      current = origin;
+      seenRooms.add(origin);
+    }
+    // Within inherited sections, check explicit lineage, including rerolls
+    // referring to an earlier candidate. At each branch boundary require an
+    // explicit link to the immediately preceding room. The oldest collected
+    // record may have a parent outside the requested collection window.
+    if (i > 0 && (boundary || origin !== room)) {
+      const sets = [];
+      if (m.parent != null && m.parent !== "") sets.push(byId.get(m.parent) ?? byTurn.get(String(m.parent)) ?? []);
+      if (m.parentTurn) sets.push(byTurn.get(m.parentTurn) ?? []);
+      const matches = intersectParents(sets);
+      // The first user input after an explicitly marked prologue can be a
+      // root in the same original room. Never exempt an actual room boundary.
+      const prologueRoot = !sets.length && !boundary && previous === null && prologueOnly && m.role === "user";
+      if (!prologueRoot) {
+        if (!sets.length) fail("missing-link", i);
+        if (!matches.length) fail("broken-link", i);
+        if (boundary ? matches.some(x => x.originRoom !== previous) : matches.some(x => x.originRoom !== origin && x.originRoom !== previous)) fail("foreign-link", i);
+      }
+    }
+    prologueOnly = prologueOnly && m.role === "assistant" && (m.prologue || i > 0 && m.continued);
+    if (!byId.has(m.id)) byId.set(m.id, []);
+    byId.get(m.id).push(m);
+    if (m.turn) {
+      if (!byTurn.has(m.turn)) byTurn.set(m.turn, []);
+      byTurn.get(m.turn).push(m);
+    }
+  }
 }
 // The compatibility UI must never hand the first-party bearer to the page's fetch.
 function siteOnlyGET(url, options) {
@@ -609,6 +680,7 @@ class CrackSite {
     this.token = token;
     this.pace = pace;
     this.last = 0;
+    this.verifiedRooms = new WeakSet();
   }
   async get(path, token, signal) {
     check(path === "/crack-api/profiles" || /^\/crack-gen\/(?:v3\/chats|character-chats)\/[0-9a-f]+(?:\/messages\?[^#]*)?$/i.test(path), "허용되지 않은 크랙 조회 경로입니다.", "identity");
@@ -665,15 +737,17 @@ class CrackSite {
       }
       check(room?._id === route.room && owners.includes(room.userId), "채팅방 소유자와 로그인 계정을 확인하지 못했습니다.", "identity");
       const account = await digest(["unm-account-v1", p._id]);
-      return {
+      const ctx = Object.freeze({
         account,
         roomId: route.room,
         id: account + "/" + route.room,
         title: typeof room.title === "string" ? room.title : route.room,
         base,
-        owners,
+        owners: Object.freeze(owners),
         token
-      };
+      });
+      this.verifiedRooms.add(ctx);
+      return ctx;
     }
     throw new AppError("채팅방 조회 경로가 변경되었습니다.", "schema");
   }
@@ -688,10 +762,10 @@ class CrackSite {
     check(Object.hasOwn(data, "nextCursor") || data.messages.length < 50, "전체 페이지의 다음 커서 형식을 확인할 수 없습니다.", "schema");
     const next = data.nextCursor ?? null;
     check(next === null || typeof next === "string", "페이지 커서 형식이 변경되었습니다.", "schema");
-    check(!!next || !(data.hasMore === true || data.hasNextPage === true), "다음 페이지 커서가 누락되었습니다.", "schema");
+    check(!!next || !(data.hasMore === true || data.hasNextPage === true || data.hasNext === true), "다음 페이지 커서가 누락되었습니다.", "schema");
     check(!next || data.messages.length > 0, "빈 페이지 뒤에 채팅이 남아 있습니다.", "schema");
     return {
-      messages: data.messages.map(m => rawMessage(m, ctx.roomId, ctx.owners)),
+      messages: data.messages.map(m => rawMessage(m, ctx.roomId, ctx.owners, this.verifiedRooms.has(ctx))),
       cursor: next || null
     };
   }
@@ -772,8 +846,10 @@ class CrackSite {
       check(JSON.stringify(head.messages) === JSON.stringify(again.messages), "페이지 조회 중 대화가 바뀌었습니다.", "race");
     }
     if (windowSpec?.anchor && !floor) missed = true;
+    rows.reverse();
+    validateRoomHistory(rows, ctx.roomId);
     return {
-      rows: rows.reverse(),
+      rows,
       head: await digest(head.messages),
       pages,
       floor,
@@ -2599,6 +2675,10 @@ class RoomEngine {
             }, ...this.cache.pages.filter(p => p.cursor !== null)]
           };
         }
+      }
+      if (snapshot) {
+        try { validateRoomHistory(snapshot.rows, this.ctx.roomId); }
+        catch (e) { if (!e.lineage) throw e; snapshot = null; }
       }
       if (!snapshot) {
         snapshot = await this.site.history(this.ctx, signal, head, () => {}, windowSpec);
